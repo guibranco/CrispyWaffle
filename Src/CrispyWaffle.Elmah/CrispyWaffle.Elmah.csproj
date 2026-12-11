@@ -12,6 +12,7 @@
   <ItemGroup>
     <!-- ReSharper disable once VulnerablePackage -->
     <PackageReference Include="ElmahCore" />
+    <PackageReference Include="Microsoft.AspNetCore.Hosting.Abstractions" />
     <PackageReference Include="System.Text.Encoding.CodePages" />
     <PackageReference Include="System.Text.Json" />
   </ItemGroup>
