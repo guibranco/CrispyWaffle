@@ -127,3 +127,13 @@ e39af29d3cf2d1b812649087d756c7e240c1113e:packages/couchdb/index.html:generic-pas
 e39af29d3cf2d1b812649087d756c7e240c1113e:packages/logstream/index.html:generic-password:626
 e39af29d3cf2d1b812649087d756c7e240c1113e:packages/rabbitmq/index.html:generic-password:570
 e39af29d3cf2d1b812649087d756c7e240c1113e:packages/utils/index.html:generic-password:838
+7cad9205ee04ec7736433923ce4e4b83a508d0ac:packages/configuration/index.html:generic-password:552
+7cad9205ee04ec7736433923ce4e4b83a508d0ac:packages/couchdb/index.html:generic-password:562
+7cad9205ee04ec7736433923ce4e4b83a508d0ac:packages/logstream/index.html:generic-password:626
+7cad9205ee04ec7736433923ce4e4b83a508d0ac:packages/rabbitmq/index.html:generic-password:570
+7cad9205ee04ec7736433923ce4e4b83a508d0ac:packages/utils/index.html:generic-password:838
+143303043baa4dd7f5b809fe8f4f67181466bc16:packages/configuration/index.html:generic-password:552
+143303043baa4dd7f5b809fe8f4f67181466bc16:packages/couchdb/index.html:generic-password:562
+143303043baa4dd7f5b809fe8f4f67181466bc16:packages/logstream/index.html:generic-password:626
+143303043baa4dd7f5b809fe8f4f67181466bc16:packages/rabbitmq/index.html:generic-password:570
+143303043baa4dd7f5b809fe8f4f67181466bc16:packages/utils/index.html:generic-password:838
