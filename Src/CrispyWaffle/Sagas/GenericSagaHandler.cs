@@ -310,6 +310,7 @@ public abstract class GenericSagaHandler<TData> : ISaga
         if (Data.IsCompleted)
         {
             Repository.Delete(Data.SagaId);
+            TimeoutVersions.TryRemove(Data.SagaId, out _);
         }
         else
         {

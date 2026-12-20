@@ -34,8 +34,9 @@ public static class SagaConsumer
                     $"Calling saga {sagaType.FullName} for message {messageType.FullName}"
                 );
                 var handler = CreateHandler(sagaType);
+                var dispatchType = ResolveDispatchType(sagaType, messageType);
                 var method = sagaType.GetMethod(nameof(GenericSagaHandler<SagaData>.ReceiveAsync));
-                var task = (Task)method.MakeGenericMethod(messageType).Invoke(handler, new object[] { message });
+                var task = (Task)method.MakeGenericMethod(dispatchType).Invoke(handler, new object[] { message });
                 await task.ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -73,6 +74,50 @@ public static class SagaConsumer
                 )
             )
             .ToArray();
+    }
+
+    /// <summary>
+    /// Resolves the type argument used to dispatch the message to the saga.
+    /// Uses the most specific marker-interface argument compatible with the message,
+    /// so value-type messages are cast through the interface the saga actually implements.
+    /// </summary>
+    /// <param name="sagaType">The saga handler type.</param>
+    /// <param name="messageType">The runtime message type.</param>
+    /// <returns>The type argument for the generic dispatch.</returns>
+    private static Type ResolveDispatchType(Type sagaType, Type messageType)
+    {
+        var candidates = sagaType.GetTypeInfo()
+            .ImplementedInterfaces.Where(i =>
+                i.GetTypeInfo().IsGenericType
+                && (
+                    i.GetGenericTypeDefinition() == typeof(IStartedBy<>)
+                    || i.GetGenericTypeDefinition() == typeof(ISagaHandle<>)
+                )
+                && i.GenericTypeArguments[0].IsAssignableFrom(messageType)
+            )
+            .Select(i => new
+            {
+                Argument = i.GenericTypeArguments[0],
+                IsStarter = i.GetGenericTypeDefinition() == typeof(IStartedBy<>),
+            })
+            .OrderByDescending(c => c.IsStarter)
+            .Select(c => c.Argument)
+            .ToArray();
+
+        if (candidates.Length == 0)
+        {
+            return messageType;
+        }
+
+        foreach (var candidate in candidates)
+        {
+            if (!candidates.Any(other => other != candidate && candidate.IsAssignableFrom(other)))
+            {
+                return candidate;
+            }
+        }
+
+        return candidates[0];
     }
 
     /// <summary>

@@ -153,7 +153,7 @@ public class SagasTests
         {
             if (DateTime.UtcNow > deadline)
             {
-                return;
+                throw new TimeoutException("The polling condition remained false after the deadline expired.");
             }
 
             await Task.Delay(25).ConfigureAwait(false);
