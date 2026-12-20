@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using CouchDB.Driver;
@@ -115,11 +116,12 @@ public class CouchDBCacheRepositoryIssue1020Tests
     }
 
     [Fact]
-    public async Task SetAsyncWithSubclassUsesSubclassDatabase()
+    public async Task SetAsyncWithSubclassUsesBaseDatabaseWithTypedSerialization()
     {
         using var httpTest = new HttpTest();
-        httpTest.RespondWithJson(new[] { "issue1020cars" });
-        httpTest.RespondWithJson(new { ok = true });
+        httpTest.RespondWithJson(new[] { "couchdbcachedocuments" });
+        httpTest.RespondWith("{\"error\":\"not_found\",\"reason\":\"missing\"}", 404);
+        httpTest.RespondWithJson(new { ok = true, id = "car-key", rev = "1-a" });
         var repository = CreateRepository();
 
         await repository.SetAsync(new Issue1020Car("Maker"), "car-key");
@@ -127,8 +129,86 @@ public class CouchDBCacheRepositoryIssue1020Tests
         var paths = httpTest
             .CallLog.Select(call => call.Request.RequestUri.AbsolutePath)
             .ToList();
-        paths.Should().Contain(path => path.StartsWith("/issue1020cars", StringComparison.Ordinal));
-        paths.Should().NotContain(path => path.Contains("couchdbcachedocuments", StringComparison.Ordinal));
+        paths.Should().Contain(path => path == "/couchdbcachedocuments/car-key");
+        paths.Should().NotContain(path => path.Contains("issue1020cars", StringComparison.Ordinal));
+        var put = httpTest.CallLog.Single(call => call.Request.Method == HttpMethod.Put);
+        put.RequestBody.Should().Contain("\"maker\":\"Maker\"");
+    }
+
+    [Fact]
+    public async Task GetAsyncWithSubclassReadsBaseDatabase()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new[] { "couchdbcachedocuments" });
+        httpTest.RespondWithJson(DocumentJson("car-key", DateTime.UtcNow.AddMinutes(5)));
+        var repository = CreateRepository(propagate: true);
+
+        var result = await repository.GetAsync<Issue1020Car>("car-key");
+
+        result.Should().NotBeNull();
+        result.Maker.Should().Be("Maker");
+        httpTest.CallLog.Select(call => call.Request.RequestUri.AbsolutePath)
+            .Should().Contain("/couchdbcachedocuments/car-key");
+    }
+
+    [Fact]
+    public async Task RemoveAsyncKeyTargetsBaseDatabaseAfterSubclassWrite()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new[] { "couchdbcachedocuments" });
+        httpTest.RespondWithJson(DocumentJson("car-key", DateTime.UtcNow.AddMinutes(5)));
+        httpTest.RespondWithJson(new { ok = true, id = "car-key", rev = "2-b" });
+        var repository = CreateRepository(propagate: true);
+
+        await repository.RemoveAsync("car-key");
+
+        var delete = httpTest.CallLog.Single(call => call.Request.Method == HttpMethod.Delete);
+        delete.Request.RequestUri.AbsolutePath.Should().Be("/couchdbcachedocuments/car-key");
+    }
+
+    [Fact]
+    public async Task GetAsyncSubkeyOverloadUsesSubkeyQueryWhenSubKeyIsNull()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new[] { "couchdbcachedocuments" });
+        httpTest.RespondWithJson(new { docs = Array.Empty<object>() });
+        var repository = CreateRepository(propagate: true);
+
+        var result = await repository.GetAsync<Issue1020Car>("car-key", (string)null);
+
+        result.Should().BeNull();
+        var find = httpTest.CallLog.Single(call => call.Request.Method == HttpMethod.Post);
+        find.Request.RequestUri.AbsolutePath.Should().Be("/couchdbcachedocuments/_find");
+    }
+
+    [Fact]
+    public async Task SetAsyncSubkeyOverloadRejectsNullSubKey()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new[] { "couchdbcachedocuments" });
+        var repository = CreateRepository(propagate: true);
+
+        Func<Task> act = async () =>
+            await repository.SetAsync(new Issue1020Car("Maker"), "car-key", (string)null);
+
+        await act.Should().ThrowAsync<ArgumentNullException>();
+        httpTest.CallLog.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task SetAsyncRepeatedKeyUpdatesExistingDocument()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new[] { "couchdbcachedocuments" });
+        httpTest.RespondWithJson(DocumentJson("car-key", DateTime.UtcNow.AddMinutes(5)));
+        httpTest.RespondWithJson(new { ok = true, id = "car-key", rev = "2-b" });
+        var repository = CreateRepository(propagate: true);
+
+        await repository.SetAsync(new Issue1020Car("NewMaker"), "car-key");
+
+        var put = httpTest.CallLog.Single(call => call.Request.Method == HttpMethod.Put);
+        put.RequestBody.Should().Contain("\"_rev\":\"1-test\"");
+        put.RequestBody.Should().Contain("\"maker\":\"NewMaker\"");
     }
 }
 

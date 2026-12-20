@@ -20,7 +20,7 @@ public class CouchDBCacheRepositoryTests : IDisposable
             Credentials = { Username = "Admin", Password = "myP@ssw0rd" },
         };
         var connector = new CouchDBConnector(connection);
-        _repository = new CouchDBCacheRepository(connector);
+        _repository = new CouchDBCacheRepository(connector, ownsConnector: true);
     }
 
     [Fact]
