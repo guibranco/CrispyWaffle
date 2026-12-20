@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using CrispyWaffle.Composition;
 using CrispyWaffle.Log;
@@ -53,7 +54,22 @@ public abstract class GenericSagaHandler<TData> : ISaga
     /// Gets the saga data for the current saga instance.
     /// Available inside <c>Handle</c> and <c>Timeout</c> methods.
     /// </summary>
-    protected TData Data { get; private set; }
+    /// <summary>
+    /// The saga data for the delivery currently executing in this async context.
+    /// Stored in an <see cref="AsyncLocal{T}"/> so concurrent deliveries sharing the
+    /// same handler instance never overwrite or clear each other's data.
+    /// </summary>
+    private readonly AsyncLocal<TData> _currentData = new();
+
+    /// <summary>
+    /// Gets the saga data for the current saga instance.
+    /// Available inside <c>Handle</c> and <c>Timeout</c> methods.
+    /// </summary>
+    protected TData Data
+    {
+        get => _currentData.Value;
+        private set => _currentData.Value = value;
+    }
 
     /// <inheritdoc />
     public bool CanReceive(Type messageType)
