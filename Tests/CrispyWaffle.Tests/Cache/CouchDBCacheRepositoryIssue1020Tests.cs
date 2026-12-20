@@ -1,0 +1,155 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using CouchDB.Driver;
+using CrispyWaffle.CouchDB.Cache;
+using CrispyWaffle.CouchDB.Utils.Communications;
+using FluentAssertions;
+using Flurl.Http.Testing;
+using Xunit;
+
+namespace CrispyWaffle.Tests.Cache;
+
+public class CouchDBCacheRepositoryIssue1020Tests
+{
+    private static CouchDBCacheRepository CreateRepository(bool propagate = false)
+    {
+        var client = new CouchClient("http://localhost");
+        return new CouchDBCacheRepository(new CouchDBConnector(client))
+        {
+            ShouldPropagateExceptions = propagate,
+        };
+    }
+
+    private static Dictionary<string, object> DocumentJson(string key, DateTime expiresAt)
+    {
+        return new Dictionary<string, object>
+        {
+            ["_id"] = key,
+            ["_rev"] = "1-test",
+            ["Key"] = key,
+            ["Maker"] = "Maker",
+            ["TTL"] = "00:10:00",
+            ["ExpiresAt"] = expiresAt,
+        };
+    }
+
+    [Fact]
+    public async Task GetAsyncWithSubclassReturnsStoredSubclass()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new[] { "issue1020cars", "couchdbcachedocuments" });
+        httpTest.RespondWithJson(DocumentJson("car-key", DateTime.UtcNow.AddMinutes(5)));
+
+        var repository = CreateRepository(propagate: true);
+
+        var result = await repository.GetAsync<Issue1020Car>("car-key");
+
+        result.Should().NotBeNull();
+        result.Maker.Should().Be("Maker");
+    }
+
+    [Fact]
+    public async Task TryGetAsyncWithSubclassReturnsStoredSubclass()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new[] { "issue1020cars", "couchdbcachedocuments" });
+        httpTest.RespondWithJson(DocumentJson("car-key", DateTime.UtcNow.AddMinutes(5)));
+
+        var repository = CreateRepository();
+
+        var (success, result) = await repository.TryGetAsync<Issue1020Car>("car-key");
+
+        success.Should().BeTrue();
+        result.Should().NotBeNull();
+        result.Maker.Should().Be("Maker");
+    }
+
+    [Fact]
+    public async Task TryGetAsyncKeyOverloadPropagatesCancellation()
+    {
+        using var cancellationSource = new CancellationTokenSource();
+        cancellationSource.Cancel();
+        var repository = CreateRepository();
+
+        Func<Task> act = async () =>
+            await repository.TryGetAsync<Issue1020Car>("car-key", cancellationSource.Token);
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+    }
+
+    [Fact]
+    public async Task TtlAsyncReturnsTimeRemaining()
+    {
+        using var httpTest = new HttpTest();
+        var expiresAt = DateTime.UtcNow.AddMinutes(5);
+        httpTest.RespondWithJson(new[] { "couchdbcachedocuments" });
+        httpTest.RespondWithJson(DocumentJson("car-key", expiresAt));
+
+        var repository = CreateRepository();
+
+        var ttl = await repository.TTLAsync("car-key");
+
+        ttl.Should().BeGreaterThan(TimeSpan.FromMinutes(4));
+        ttl.Should().BeLessThanOrEqualTo(TimeSpan.FromMinutes(5));
+    }
+
+    [Fact]
+    public void DisposeDoesNotDisposeInjectedConnectorByDefault()
+    {
+        var connector = new Issue1020TrackingConnector(new CouchClient("http://localhost"));
+        var repository = new CouchDBCacheRepository(connector);
+
+        repository.Dispose();
+
+        connector.WasDisposed.Should().BeFalse();
+
+        var ownedConnector = new Issue1020TrackingConnector(new CouchClient("http://localhost"));
+        var ownedRepository = new CouchDBCacheRepository(ownedConnector, true);
+
+        ownedRepository.Dispose();
+
+        ownedConnector.WasDisposed.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task SetAsyncWithSubclassUsesSubclassDatabase()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new[] { "issue1020cars" });
+        httpTest.RespondWithJson(new { ok = true });
+        var repository = CreateRepository();
+
+        await repository.SetAsync(new Issue1020Car("Maker"), "car-key");
+
+        var paths = httpTest
+            .CallLog.Select(call => call.Request.RequestUri.AbsolutePath)
+            .ToList();
+        paths.Should().Contain(path => path.StartsWith("/issue1020cars", StringComparison.Ordinal));
+        paths.Should().NotContain(path => path.Contains("couchdbcachedocuments", StringComparison.Ordinal));
+    }
+}
+
+public class Issue1020Car : CouchDBCacheDocument
+{
+    public Issue1020Car(string maker) => Maker = maker;
+
+    public Issue1020Car() { }
+
+    public string Maker { get; set; }
+}
+
+public class Issue1020TrackingConnector : CouchDBConnector
+{
+    public Issue1020TrackingConnector(CouchClient client)
+        : base(client) { }
+
+    public bool WasDisposed { get; private set; }
+
+    protected override void Dispose(bool disposing)
+    {
+        WasDisposed = true;
+    }
+}

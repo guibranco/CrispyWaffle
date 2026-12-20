@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using CouchDB.Driver;
@@ -20,6 +21,7 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
     /// The connector.
     /// </summary>
     private readonly CouchDBConnector _connector;
+    private readonly bool _ownsConnector;
 
     /// <summary>
     /// Gets or sets a value indicating whether [should propagate exceptions].
@@ -31,7 +33,19 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
     /// Initializes a new instance of the <see cref="CouchDBCacheRepository"/> class.
     /// </summary>
     /// <param name="connector">The connector.</param>
-    public CouchDBCacheRepository(CouchDBConnector connector) => _connector = connector;
+    public CouchDBCacheRepository(CouchDBConnector connector)
+        : this(connector, false) { }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CouchDBCacheRepository"/> class.
+    /// </summary>
+    /// <param name="connector">The connector.</param>
+    /// <param name="ownsConnector">Whether this repository owns and should dispose the connector.</param>
+    public CouchDBCacheRepository(CouchDBConnector connector, bool ownsConnector)
+    {
+        _connector = connector;
+        _ownsConnector = ownsConnector;
+    }
 
     /// <summary>
     /// Retrieves the count of documents of type <typeparamref name="T"/> in the CouchDB database.
@@ -101,9 +115,8 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             return default;
         }
 
-        var result = await GetSpecificAsync<CouchDBCacheDocument>(key);
-
-        return (T)(object)result;
+        return await GetSpecificByRuntimeTypeAsync<T>(key, null, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -135,9 +148,8 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             return default;
         }
 
-        var result = await GetSpecificAsync<CouchDBCacheDocument>(key, subKey, cancellationToken);
-
-        return (T)(object)result;
+        return await GetSpecificByRuntimeTypeAsync<T>(key, subKey, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -406,7 +418,8 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             return;
         }
 
-        await SetSpecificAsync((CouchDBCacheDocument)(object)value, key, ttl, cancellationToken);
+        await SetSpecificByRuntimeTypeAsync(value, key, null, ttl, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -440,12 +453,7 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
                 return;
             }
 
-            await SetSpecificAsync(
-                    (CouchDBCacheDocument)(object)value,
-                    key,
-                    subKey,
-                    cancellationToken
-                )
+            await SetSpecificByRuntimeTypeAsync(value, key, subKey, null, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -576,19 +584,18 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var get = await GetAsync<CouchDBCacheDocument>(key, cancellationToken);
+            var get = await GetAsync<T>(key, cancellationToken).ConfigureAwait(false);
 
-            if (get != default)
+            if (!EqualityComparer<T>.Default.Equals(get, default))
             {
-                var value = (T)(object)get;
-                return (true, value);
+                return (true, get);
             }
         }
         catch (OperationCanceledException)
         {
             // Always propagate cancellation
-            LogConsumer.Warning($"Operation cancelled while setting document with key: {key}");
-            return (false, default(T));
+            LogConsumer.Warning($"Operation cancelled while getting document with key: {key}");
+            throw;
         }
         catch (Exception e)
         {
@@ -629,11 +636,10 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var get = await GetAsync<CouchDBCacheDocument>(key, subKey, cancellationToken);
-            if (get != default)
+            var get = await GetAsync<T>(key, subKey, cancellationToken).ConfigureAwait(false);
+            if (!EqualityComparer<T>.Default.Equals(get, default))
             {
-                var value = (T)(object)get;
-                return (true, value);
+                return (true, get);
             }
         }
         catch (OperationCanceledException)
@@ -681,7 +687,13 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             var document = await GetAsync<CouchDBCacheDocument>(key, cancellationToken)
                 .ConfigureAwait(false);
 
-            return document?.TTL ?? TimeSpan.Zero;
+            if (document == null || document.ExpiresAt == default)
+            {
+                return TimeSpan.Zero;
+            }
+
+            var remaining = document.ExpiresAt - DateTime.UtcNow;
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
         }
         catch (OperationCanceledException)
         {
@@ -741,7 +753,64 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
     /// </remarks>
     public void Dispose()
     {
-        _connector.Dispose();
+        if (_ownsConnector)
+        {
+            _connector.Dispose();
+        }
+
         GC.SuppressFinalize(this);
+    }
+
+    private async Task<T> GetSpecificByRuntimeTypeAsync<T>(
+        string key,
+        string subKey,
+        CancellationToken cancellationToken
+    )
+    {
+        var parameterTypes = subKey == null
+            ? new[] { typeof(string), typeof(CancellationToken) }
+            : new[] { typeof(string), typeof(string), typeof(CancellationToken) };
+        var arguments = subKey == null
+            ? new object[] { key, cancellationToken }
+            : new object[] { key, subKey, cancellationToken };
+
+        var method = typeof(CouchDBCacheRepository)
+            .GetMethod(
+                nameof(GetSpecificAsync),
+                BindingFlags.Instance | BindingFlags.Public,
+                null,
+                parameterTypes,
+                null
+            )
+            .MakeGenericMethod(typeof(T));
+        var task = (Task<T>)method.Invoke(this, arguments);
+
+        return await task.ConfigureAwait(false);
+    }
+
+    private async Task SetSpecificByRuntimeTypeAsync<T>(
+        T value,
+        string key,
+        string subKey,
+        TimeSpan? ttl,
+        CancellationToken cancellationToken
+    )
+    {
+        var isSubKey = subKey != null;
+        var method = typeof(CouchDBCacheRepository)
+            .GetMethods(BindingFlags.Instance | BindingFlags.Public)
+            .Single(
+                m =>
+                    m.Name == nameof(SetSpecificAsync)
+                    && m.GetParameters().Length == 4
+                    && m.GetParameters()[2].ParameterType
+                        == (isSubKey ? typeof(string) : typeof(TimeSpan?))
+            )
+            .MakeGenericMethod(typeof(T));
+        var arguments = isSubKey
+            ? new object[] { value, key, subKey, cancellationToken }
+            : new object[] { value, key, ttl, cancellationToken };
+
+        await ((Task)method.Invoke(this, arguments)).ConfigureAwait(false);
     }
 }
