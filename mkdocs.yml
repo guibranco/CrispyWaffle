@@ -38,6 +38,7 @@ nav:
       - Caching: core/caching.md
       - Events: core/events.md
       - Commands: core/commands.md
+      - Sagas: core/sagas.md
       - Scheduler: core/scheduler.md
       - Serialization: core/serialization.md
       - Telemetry: core/telemetry.md
