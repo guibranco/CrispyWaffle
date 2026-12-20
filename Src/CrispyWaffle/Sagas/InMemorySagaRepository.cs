@@ -1,0 +1,27 @@
+using System;
+using System.Collections.Concurrent;
+
+namespace CrispyWaffle.Sagas;
+
+/// <summary>
+/// An in-memory saga repository.
+/// Suitable for testing and single-node scenarios.
+/// </summary>
+/// <typeparam name="TData">The type of the saga data.</typeparam>
+public class InMemorySagaRepository<TData> : ISagaRepository<TData>
+    where TData : class, ISagaData
+{
+    /// <summary>
+    /// The stored saga instances.
+    /// </summary>
+    private readonly ConcurrentDictionary<Guid, TData> _storage = new();
+
+    /// <inheritdoc />
+    public void Save(TData sagaData) => _storage[sagaData.SagaId] = sagaData;
+
+    /// <inheritdoc />
+    public TData Load(Guid sagaId) => _storage.TryGetValue(sagaId, out var data) ? data : null;
+
+    /// <inheritdoc />
+    public void Delete(Guid sagaId) => _storage.TryRemove(sagaId, out _);
+}

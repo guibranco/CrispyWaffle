@@ -1,6 +1,8 @@
-﻿using System.Threading.Tasks;
+﻿using System;
+using System.Threading.Tasks;
 using CrispyWaffle.Composition;
 using CrispyWaffle.Log;
+using CrispyWaffle.Sagas;
 
 namespace CrispyWaffle.Events;
 
@@ -33,6 +35,8 @@ public static class EventsConsumer
 
             handler.Handle(@event);
         }
+
+        DispatchToSagas(@event);
     }
 
     /// <summary>
@@ -61,5 +65,26 @@ public static class EventsConsumer
                 handler.HandleAsync(@event);
             }
         });
+
+        await SagaConsumer.DispatchAsync(@event).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Dispatches the event to interested saga handlers, swallowing lookup failures
+    /// so that events without sagas keep working as before.
+    /// </summary>
+    /// <typeparam name="TEvent">The type of the event.</typeparam>
+    /// <param name="event">The event.</param>
+    private static void DispatchToSagas<TEvent>(TEvent @event)
+        where TEvent : IEvent
+    {
+        try
+        {
+            SagaConsumer.Dispatch(@event);
+        }
+        catch (Exception ex)
+        {
+            LogConsumer.Warning($"Unable to dispatch event to sagas: {ex.Message}");
+        }
     }
 }
