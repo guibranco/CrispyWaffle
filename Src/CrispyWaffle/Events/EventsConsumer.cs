@@ -91,7 +91,13 @@ public static class EventsConsumer
         }
         catch (Exception ex)
         {
-            LogConsumer.Warning($"Unable to dispatch event to sagas: {ex.Message}");
+            try
+            {
+                LogConsumer.Warning($"Unable to dispatch event to sagas: {ex.Message}");
+            }
+            catch (Exception)
+            {
+            }
         }
     }
 }

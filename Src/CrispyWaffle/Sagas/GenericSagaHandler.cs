@@ -46,14 +46,7 @@ public abstract class GenericSagaHandler<TData> : ISaga
     /// <returns>The saga repository.</returns>
     private static ISagaRepository<TData> ResolveRepository()
     {
-        try
-        {
-            return ServiceLocator.TryResolve<ISagaRepository<TData>>() ?? DefaultRepository;
-        }
-        catch (Exception)
-        {
-            return DefaultRepository;
-        }
+        return ServiceLocator.TryResolve<ISagaRepository<TData>>() ?? DefaultRepository;
     }
 
     /// <summary>
@@ -158,8 +151,7 @@ public abstract class GenericSagaHandler<TData> : ISaga
         {
             starter.Handle(message);
         }
-
-        if (IsMessageTarget(typeof(ISagaHandle<>), typeof(TMessage)) && this is ISagaHandle<TMessage> continuation)
+        else if (this is ISagaHandle<TMessage> continuation)
         {
             continuation.Handle(message);
         }
@@ -324,8 +316,10 @@ public abstract class GenericSagaHandler<TData> : ISaga
     protected virtual Guid GetSagaId<TMessage>(TMessage message)
     {
         var type = message.GetType();
-        var property = type.GetProperty("SagaId") ?? type.GetProperty("Identifier");
-        return property != null && property.PropertyType == typeof(Guid)
+        var property =
+            type.GetProperty("SagaId", typeof(Guid))
+            ?? type.GetProperty("Identifier", typeof(Guid));
+        return property != null
             ? (Guid)property.GetValue(message)
             : Guid.Empty;
     }

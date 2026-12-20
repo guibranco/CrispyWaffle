@@ -66,6 +66,7 @@ public static class SagaConsumer
             .TypesCache.Where(t =>
                 typeof(ISagaHandler).IsAssignableFrom(t)
                 && !t.GetTypeInfo().IsAbstract
+                && !t.ContainsGenericParameters
                 && (
                     ImplementsMarker(t, typeof(IStartedBy<>), messageType)
                     || ImplementsMarker(t, typeof(ISagaHandle<>), messageType)

@@ -18,7 +18,7 @@ public class InMemorySagaRepository<TData> : ISagaRepository<TData>
     private readonly ConcurrentDictionary<Guid, TData> _storage = new();
 
     /// <inheritdoc />
-    public void Save(TData sagaData) => _storage[sagaData.SagaId] = sagaData;
+    public void Save(TData sagaData) => _storage[sagaData.SagaId] = Copy(sagaData);
 
     /// <inheritdoc />
     public TData Load(Guid sagaId) =>

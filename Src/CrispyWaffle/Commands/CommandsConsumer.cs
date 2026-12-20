@@ -85,7 +85,13 @@ public static class CommandsConsumer
         }
         catch (Exception ex)
         {
-            LogConsumer.Warning($"Unable to dispatch command to sagas: {ex.Message}");
+            try
+            {
+                LogConsumer.Warning($"Unable to dispatch command to sagas: {ex.Message}");
+            }
+            catch (Exception)
+            {
+            }
         }
     }
 }
