@@ -21,17 +21,29 @@ public static class SagaConsumer
     /// <returns>A task representing the asynchronous operation.</returns>
     public static async Task DispatchAsync<TMessage>(TMessage message)
     {
-        var messageType = typeof(TMessage);
+        var messageType = typeof(TMessage).GetTypeInfo().IsInterface
+            || typeof(TMessage).IsAbstract
+                ? message.GetType()
+                : typeof(TMessage);
 
         foreach (var sagaType in FindSagaTypes(messageType))
         {
-            LogConsumer.Trace(
-                $"Calling saga {sagaType.FullName} for message {messageType.FullName}"
-            );
-            var handler = CreateHandler(sagaType);
-            var method = sagaType.GetMethod(nameof(GenericSagaHandler<SagaData>.ReceiveAsync));
-            var task = (Task)method.MakeGenericMethod(messageType).Invoke(handler, new object[] { message });
-            await task.ConfigureAwait(false);
+            try
+            {
+                LogConsumer.Trace(
+                    $"Calling saga {sagaType.FullName} for message {messageType.FullName}"
+                );
+                var handler = CreateHandler(sagaType);
+                var method = sagaType.GetMethod(nameof(GenericSagaHandler<SagaData>.ReceiveAsync));
+                var task = (Task)method.MakeGenericMethod(messageType).Invoke(handler, new object[] { message });
+                await task.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                LogConsumer.Warning(
+                    $"Saga {sagaType.FullName} failed to handle {messageType.FullName}: {ex.Message}"
+                );
+            }
         }
     }
 

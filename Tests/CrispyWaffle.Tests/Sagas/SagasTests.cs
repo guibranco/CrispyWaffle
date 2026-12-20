@@ -56,7 +56,10 @@ public class SagasTests
         Assert.NotNull(started);
         Assert.True(started.Started);
 
-        await Task.Delay(1000);
+        await WaitUntilAsync(
+                () => GenericSagaHandler<CompletingSagaData>.DefaultRepository.Load(sagaId) == null
+            )
+            .ConfigureAwait(false);
 
         Assert.Null(GenericSagaHandler<CompletingSagaData>.DefaultRepository.Load(sagaId));
     }
@@ -68,7 +71,10 @@ public class SagasTests
 
         EventsConsumer.Raise(new SchedulingStartedEvent(sagaId));
 
-        await Task.Delay(1000);
+        await WaitUntilAsync(
+                () => GenericSagaHandler<SchedulingSagaData>.DefaultRepository.Load(sagaId)?.TimeoutReceived == true
+            )
+            .ConfigureAwait(false);
 
         var data = GenericSagaHandler<SchedulingSagaData>.DefaultRepository.Load(sagaId);
         Assert.NotNull(data);
@@ -100,14 +106,57 @@ public class SagasTests
         var sagaId = Guid.NewGuid();
 
         EventsConsumer.Raise(new OrderStartedEvent(sagaId));
+        EventsConsumer.Raise(new ShipmentArrangedEvent(sagaId));
 
         var repository = GenericSagaHandler<OrderSagaData>.DefaultRepository;
-        var first = repository.Load(sagaId);
-        Assert.NotNull(first);
+        var data = repository.Load(sagaId);
+        Assert.NotNull(data);
+        Assert.True(data.ShipmentArranged);
+        Assert.Equal("ShipmentArranged", data.State);
+        Assert.False(data.IsCompleted);
+    }
 
-        repository.Save(first);
-        var second = repository.Load(sagaId);
-        Assert.Equal(first.SagaId, second.SagaId);
-        Assert.Equal(first.CreatedAt, second.CreatedAt);
+    [Fact]
+    public void ValidateFailingContinuationDoesNotPersistPartialChanges()
+    {
+        var sagaId = Guid.NewGuid();
+
+        EventsConsumer.Raise(new OrderStartedEvent(sagaId));
+        EventsConsumer.Raise(new FailingPaymentEvent(sagaId));
+
+        var data = GenericSagaHandler<OrderSagaData>.DefaultRepository.Load(sagaId);
+        Assert.NotNull(data);
+        Assert.True(data.OrderStarted);
+        Assert.False(data.PaymentReceived);
+        Assert.Equal("OrderStarted", data.State);
+    }
+
+    [Fact]
+    public void ValidateRedeliveredStartDoesNotResetSaga()
+    {
+        var sagaId = Guid.NewGuid();
+
+        EventsConsumer.Raise(new OrderStartedEvent(sagaId));
+        EventsConsumer.Raise(new ShipmentArrangedEvent(sagaId));
+        EventsConsumer.Raise(new OrderStartedEvent(sagaId));
+
+        var data = GenericSagaHandler<OrderSagaData>.DefaultRepository.Load(sagaId);
+        Assert.NotNull(data);
+        Assert.True(data.ShipmentArranged);
+        Assert.Equal("ShipmentArranged", data.State);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > deadline)
+            {
+                return;
+            }
+
+            await Task.Delay(25).ConfigureAwait(false);
+        }
     }
 }

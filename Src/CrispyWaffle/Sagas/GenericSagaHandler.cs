@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using CrispyWaffle.Composition;
+using CrispyWaffle.Log;
 
 namespace CrispyWaffle.Sagas;
 
@@ -13,7 +15,7 @@ namespace CrispyWaffle.Sagas;
 /// <see cref="ISagaTimeout{TTimeout}"/> for timeout messages.
 /// </summary>
 /// <typeparam name="TData">The type of the saga data.</typeparam>
-public abstract class GenericSagaHandler<TData> : ISagaHandler
+public abstract class GenericSagaHandler<TData> : ISaga
     where TData : class, ISagaData, new()
 {
     /// <summary>
@@ -134,9 +136,20 @@ public abstract class GenericSagaHandler<TData> : ISagaHandler
     /// <returns>A task representing the asynchronous operation.</returns>
     private async Task StartAsync<TMessage>(TMessage message)
     {
+        var sagaId = GetSagaId(message);
+        if (sagaId != Guid.Empty)
+        {
+            var existing = Repository.Load(sagaId);
+            if (existing != null)
+            {
+                Data = existing;
+                return;
+            }
+        }
+
         Data = new TData
         {
-            SagaId = GetSagaId(message) == Guid.Empty ? Guid.NewGuid() : GetSagaId(message),
+            SagaId = sagaId == Guid.Empty ? Guid.NewGuid() : sagaId,
             CreatedAt = DateTime.UtcNow,
             State = "Started",
         };
@@ -161,9 +174,26 @@ public abstract class GenericSagaHandler<TData> : ISagaHandler
     /// <param name="sagaId">The saga identifier.</param>
     /// <param name="timeout">The timeout message.</param>
     /// <returns>A task representing the asynchronous operation.</returns>
-    public async Task ReceiveTimeoutAsync<TTimeout>(Guid sagaId, TTimeout timeout)
+    public Task ReceiveTimeoutAsync<TTimeout>(Guid sagaId, TTimeout timeout) =>
+        ReceiveTimeoutAsync(sagaId, null, timeout);
+
+    /// <summary>
+    /// Receives a timeout message and dispatches it to the matching <c>Timeout</c> method,
+    /// ignoring the timeout when its generation has been superseded by a newer one.
+    /// </summary>
+    /// <typeparam name="TTimeout">The type of the timeout message.</typeparam>
+    /// <param name="sagaId">The saga identifier.</param>
+    /// <param name="version">The timeout generation, or <see langword="null"/> to skip the staleness check.</param>
+    /// <param name="timeout">The timeout message.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    public async Task ReceiveTimeoutAsync<TTimeout>(Guid sagaId, long? version, TTimeout timeout)
     {
         if (this is not ISagaTimeout<TTimeout> handler)
+        {
+            return;
+        }
+
+        if (version.HasValue && !IsCurrentTimeout(sagaId, version.Value))
         {
             return;
         }
@@ -188,11 +218,62 @@ public abstract class GenericSagaHandler<TData> : ISagaHandler
     protected void ScheduleTimeout<TTimeout>(TTimeout timeout, TimeSpan dueTime)
     {
         var sagaId = Data.SagaId;
+        var version = TimeoutVersions.AddOrUpdate(sagaId, 1, (_, current) => current + 1);
         _ = Task.Run(async () =>
         {
-            await Task.Delay(dueTime).ConfigureAwait(false);
-            await CreateInstance().ReceiveTimeoutAsync(sagaId, timeout).ConfigureAwait(false);
+            try
+            {
+                await Task.Delay(dueTime).ConfigureAwait(false);
+                await WaitForPersistenceAsync(sagaId).ConfigureAwait(false);
+                if (!IsCurrentTimeout(sagaId, version))
+                {
+                    return;
+                }
+
+                await CreateInstance()
+                    .ReceiveTimeoutAsync(sagaId, version, timeout)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                LogConsumer.Warning(
+                    $"Timeout processing failed for saga {sagaId}: {ex.Message}"
+                );
+            }
         });
+    }
+
+    /// <summary>
+    /// The timeout generation counter per saga, used to ignore superseded timeouts.
+    /// </summary>
+    private static readonly ConcurrentDictionary<Guid, long> TimeoutVersions = new();
+
+    /// <summary>
+    /// Checks whether the specified timeout generation is still the current one for the saga.
+    /// </summary>
+    /// <param name="sagaId">The saga identifier.</param>
+    /// <param name="version">The timeout generation.</param>
+    /// <returns><see langword="true"/> when the timeout is still current.</returns>
+    private static bool IsCurrentTimeout(Guid sagaId, long version) =>
+        TimeoutVersions.TryGetValue(sagaId, out var current) && current == version;
+
+    /// <summary>
+    /// Waits briefly for the saga to be persisted, covering the window between
+    /// scheduling a timeout and the initial save completing.
+    /// </summary>
+    /// <param name="sagaId">The saga identifier.</param>
+    /// <returns>A task representing the asynchronous operation.</returns>
+    private async Task WaitForPersistenceAsync(Guid sagaId)
+    {
+        for (var attempt = 0; attempt < 10; attempt++)
+        {
+            if (Repository.Load(sagaId) != null)
+            {
+                return;
+            }
+
+            await Task.Delay(10).ConfigureAwait(false);
+        }
     }
 
     /// <summary>

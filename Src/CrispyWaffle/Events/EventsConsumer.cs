@@ -66,7 +66,14 @@ public static class EventsConsumer
             }
         });
 
-        await SagaConsumer.DispatchAsync(@event).ConfigureAwait(false);
+        try
+        {
+            await SagaConsumer.DispatchAsync(@event).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            LogConsumer.Warning($"Unable to dispatch event to sagas: {ex.Message}");
+        }
     }
 
     /// <summary>

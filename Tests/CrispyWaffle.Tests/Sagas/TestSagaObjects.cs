@@ -34,16 +34,34 @@ internal class TestSagaObjects
         public CompletingStartedEvent(Guid sagaId) => SagaId = sagaId;
     }
 
+    internal sealed class ShipmentArrangedEvent : IEvent
+    {
+        public Guid SagaId { get; }
+
+        public ShipmentArrangedEvent(Guid sagaId) => SagaId = sagaId;
+    }
+
+    internal sealed class FailingPaymentEvent : IEvent
+    {
+        public Guid SagaId { get; }
+
+        public FailingPaymentEvent(Guid sagaId) => SagaId = sagaId;
+    }
+
     internal class OrderSagaData : SagaData
     {
         public bool OrderStarted { get; set; }
 
         public bool PaymentReceived { get; set; }
+
+        public bool ShipmentArranged { get; set; }
     }
 
     internal class SchedulingSagaData : SagaData
     {
         public bool Started { get; set; }
+
+        public bool TimeoutReceived { get; set; }
     }
 
     internal class CompletingSagaData : SagaData
@@ -61,7 +79,9 @@ internal class TestSagaObjects
     internal sealed class OrderSaga
         : GenericSagaHandler<OrderSagaData>,
             IStartedBy<OrderStartedEvent>,
-            ISagaHandle<PaymentReceivedEvent>
+            ISagaHandle<PaymentReceivedEvent>,
+            ISagaHandle<ShipmentArrangedEvent>,
+            ISagaHandle<FailingPaymentEvent>
     {
         public void Handle(OrderStartedEvent message)
         {
@@ -78,17 +98,45 @@ internal class TestSagaObjects
                 MarkAsComplete();
             }
         }
+
+        public void Handle(ShipmentArrangedEvent message)
+        {
+            Data.ShipmentArranged = true;
+            Data.State = "ShipmentArranged";
+        }
+
+        public void Handle(FailingPaymentEvent message)
+        {
+            Data.PaymentReceived = true;
+            throw new InvalidOperationException("Simulated handler failure");
+        }
+    }
+
+    internal sealed class ThrowingSaga
+        : GenericSagaHandler<SchedulingSagaData>,
+            IStartedBy<OrderStartedEvent>
+    {
+        public void Handle(OrderStartedEvent message)
+        {
+            throw new InvalidOperationException("Simulated saga failure");
+        }
     }
 
     internal sealed class SchedulingSaga
         : GenericSagaHandler<SchedulingSagaData>,
-            IStartedBy<SchedulingStartedEvent>
+            IStartedBy<SchedulingStartedEvent>,
+            ISagaTimeout<OrderTimeout>
     {
         public void Handle(SchedulingStartedEvent message)
         {
             Data.Started = true;
             Data.State = "Started";
             ScheduleTimeout(new OrderTimeout(), TimeSpan.FromMilliseconds(200));
+        }
+
+        public void Timeout(OrderTimeout timeout)
+        {
+            Data.TimeoutReceived = true;
         }
     }
 

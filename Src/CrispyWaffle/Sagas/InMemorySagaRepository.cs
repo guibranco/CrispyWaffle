@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Reflection;
 
 namespace CrispyWaffle.Sagas;
 
@@ -20,7 +21,20 @@ public class InMemorySagaRepository<TData> : ISagaRepository<TData>
     public void Save(TData sagaData) => _storage[sagaData.SagaId] = sagaData;
 
     /// <inheritdoc />
-    public TData Load(Guid sagaId) => _storage.TryGetValue(sagaId, out var data) ? data : null;
+    public TData Load(Guid sagaId) =>
+        _storage.TryGetValue(sagaId, out var data) ? Copy(data) : null;
+
+    /// <summary>
+    /// Creates a shallow copy of the stored data so handler mutations are only
+    /// visible to the repository after a successful save.
+    /// </summary>
+    /// <param name="data">The stored saga data.</param>
+    /// <returns>A shallow copy of the saga data.</returns>
+    private static TData Copy(TData data) =>
+        (TData)typeof(object)
+            .GetTypeInfo()
+            .GetDeclaredMethod(nameof(MemberwiseClone))
+            .Invoke(data, null);
 
     /// <inheritdoc />
     public void Delete(Guid sagaId) => _storage.TryRemove(sagaId, out _);
