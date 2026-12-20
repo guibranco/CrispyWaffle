@@ -181,7 +181,26 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             {
                 // Delete the revision that was read: if another writer renewed the document in the
                 // meantime, CouchDB rejects this stale delete with a conflict instead of losing the renewal.
-                await clientDb.DeleteAsync(doc).ConfigureAwait(false);
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await clientDb.DeleteAsync(doc).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    LogConsumer.Error($"Failed to delete expired document with key: {key}", e);
+                    if (ShouldPropagateExceptions)
+                    {
+                        throw;
+                    }
+
+                    LogConsumer.Handle(e);
+                }
+
                 return default;
             }
 
@@ -232,7 +251,29 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             if (doc != default && doc.ExpiresAt != default && doc.ExpiresAt <= DateTime.UtcNow)
             {
                 // Delete the revision that was read so a concurrent renewal is not removed.
-                await client.DeleteAsync(doc).ConfigureAwait(false);
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await client.DeleteAsync(doc).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    LogConsumer.Error(
+                        $"Failed to delete expired document with key: {key} and sub key: {subKey}",
+                        e
+                    );
+                    if (ShouldPropagateExceptions)
+                    {
+                        throw;
+                    }
+
+                    LogConsumer.Handle(e);
+                }
+
                 return default;
             }
 
@@ -419,13 +460,33 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        if (!typeof(CouchDBCacheDocument).IsAssignableFrom(typeof(T)))
+        try
         {
-            return;
-        }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!typeof(CouchDBCacheDocument).IsAssignableFrom(typeof(T)))
+            {
+                return;
+            }
 
-        await SetCacheByRuntimeTypeAsync(value, key, false, null, ttl, cancellationToken)
-            .ConfigureAwait(false);
+            await SetCacheByRuntimeTypeAsync(value, key, false, null, ttl, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            LogConsumer.Warning($"Operation cancelled while setting document with key: {key}");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogConsumer.Error(
+                $"Failed to set cache item with key: '{key}', type: {typeof(T).Name}",
+                ex
+            );
+            if (ShouldPropagateExceptions)
+            {
+                throw;
+            }
+        }
     }
 
     /// <summary>
@@ -810,7 +871,26 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
                 && doc.ExpiresAt <= DateTime.UtcNow
             )
             {
-                await db.DeleteAsync(doc).ConfigureAwait(false);
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await db.DeleteAsync(doc).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    LogConsumer.Error($"Failed to delete expired document with key: {key}", e);
+                    if (ShouldPropagateExceptions)
+                    {
+                        throw;
+                    }
+
+                    LogConsumer.Handle(e);
+                }
+
                 return default;
             }
 
