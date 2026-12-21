@@ -1,4 +1,5 @@
-﻿using System.Threading.Tasks;
+﻿using System.Linq;
+using System.Threading.Tasks;
 using CrispyWaffle.Composition;
 using CrispyWaffle.Log;
 
@@ -11,11 +12,11 @@ namespace CrispyWaffle.Events;
 public static class EventsConsumer
 {
     /// <summary>
-    /// Raises the specified event synchronously and invokes all registered handlers for the event.
-    /// Handlers are resolved from the service locator and invoked in the order they are registered.
+    /// Raises the specified event synchronously and invokes all discovered handlers for the event.
+    /// The service locator discovers handlers by type scanning. Invocation order is unspecified.
     /// </summary>
     /// <typeparam name="TEvent">The type of the event to raise. The event must implement <see cref="IEvent"/>.</typeparam>
-    /// <param name="event">The event to raise. It will be passed to all the registered handlers.</param>
+    /// <param name="event">The event to raise. It will be passed to all discovered handlers.</param>
     /// <remarks>
     /// This method resolves all synchronous event handlers for the specified event type
     /// and calls their <see cref="IEventHandler{TEvent}.Handle(TEvent)"/> method.
@@ -36,30 +37,32 @@ public static class EventsConsumer
     }
 
     /// <summary>
-    /// Raises the specified event asynchronously and invokes all registered asynchronous handlers for the event.
-    /// Handlers are resolved from the service locator and invoked in the order they are registered.
+    /// Raises the specified event asynchronously and invokes all discovered asynchronous handlers for the event.
+    /// The service locator discovers handlers by type scanning. Invocation order is unspecified.
     /// </summary>
     /// <typeparam name="TEvent">The type of the event to raise. The event must implement <see cref="IEvent"/>.</typeparam>
-    /// <param name="event">The event to raise. It will be passed to all the registered handlers asynchronously.</param>
+    /// <param name="event">The event to raise. It will be passed to all discovered handlers asynchronously.</param>
     /// <returns>A task that represents the asynchronous operation.</returns>
     /// <remarks>
     /// This method resolves all asynchronous event handlers for the specified event type
     /// and calls their <see cref="IEventHandlerAsync{TEvent}.HandleAsync(TEvent)"/> method.
-    /// The event handlers will be executed asynchronously in parallel.
+    /// Handlers are resolved on the thread pool before invocation. Handler tasks may overlap. The returned task waits for all handlers and propagates failures.
     /// </remarks>
-    public static async Task RaiseAsync<TEvent>(TEvent @event)
+    public static Task RaiseAsync<TEvent>(TEvent @event)
         where TEvent : IEvent
     {
-        await Task.Run(() =>
+        return Task.Run(() =>
         {
-            var handlers = ServiceLocator.ResolveAll<IEventHandlerAsync<TEvent>>();
-            foreach (var handler in handlers)
-            {
-                LogConsumer.Trace(
-                    $"Calling {handler.GetType().FullName} for event {@event.GetType().FullName}"
-                );
-                handler.HandleAsync(@event);
-            }
+            var handlers = ServiceLocator.ResolveAll<IEventHandlerAsync<TEvent>>().ToArray();
+            return Task.WhenAll(
+                handlers.Select(async handler =>
+                {
+                    LogConsumer.Trace(
+                        $"Calling {handler.GetType().FullName} for event {@event.GetType().FullName}"
+                    );
+                    await handler.HandleAsync(@event).ConfigureAwait(false);
+                })
+            );
         });
     }
 }
