@@ -17,12 +17,7 @@ Use events for one-to-many notifications with no return value. When you need exa
 
 Handlers are called one after another on the calling thread, in the order their types appear in the loaded assemblies. That order is not the registration order and should not be relied on. Before each call, a trace message is written through `LogConsumer.Trace`. If a handler throws, the exception propagates to the caller of `Raise` and the remaining handlers are not called.
 
-`EventsConsumer.RaiseAsync(event)` resolves `IEventHandlerAsync<TEvent>` handlers the same way, inside `Task.Run`, and calls `HandleAsync` on each of them in turn. The returned tasks are not awaited. As a result:
-
-- The task returned by `RaiseAsync` completes once every handler has been started, usually before the handlers have finished their asynchronous work.
-- An exception thrown before a handler's first `await` faults the `RaiseAsync` task and stops the remaining handlers. An exception thrown after the first `await` is not observed by the caller.
-
-If a handler must finish before you continue, raise the event synchronously, or have the handler signal completion itself.
+RaiseAsync discovers asynchronous handlers in the same way. It calls each handler in turn without waiting for the previous task to finish. Asynchronous work can overlap. Await the returned task to wait for all handlers and observe failures.
 
 The two handler interfaces are independent: `Raise` only calls `IEventHandler<TEvent>` implementations and `RaiseAsync` only calls `IEventHandlerAsync<TEvent>` implementations. A class can implement both.
 
@@ -64,7 +59,7 @@ public static class Program
 | Member | Description |
 |---|---|
 | `Raise<TEvent>(TEvent @event)` | Constraint: `TEvent : IEvent`. Calls `Handle` on every `IEventHandler<TEvent>` implementation, synchronously and sequentially. Exceptions from a handler propagate and stop the remaining handlers. Does nothing if there are no handlers. |
-| `RaiseAsync<TEvent>(TEvent @event)` | Constraint: `TEvent : IEvent`. Returns `Task`. Calls `HandleAsync` on every `IEventHandlerAsync<TEvent>` implementation on a thread-pool thread without awaiting the handler tasks. See "How it works" for completion and error behavior. |
+| `RaiseAsync<TEvent>(TEvent @event)` | Constraint: `TEvent : IEvent`. Returns `Task`. Calls `HandleAsync` on every `IEventHandlerAsync<TEvent>` implementation and awaits all handler tasks. See "How it works" for completion and error behavior. |
 
 ### `IEvent`
 
@@ -86,7 +81,7 @@ It has no members. Put the data the handlers need in properties of the event cla
 
 | Member | Description |
 |---|---|
-| `Task HandleAsync(TEvent args)` | Called by `EventsConsumer.RaiseAsync` with the raised event. The returned task is not awaited by the consumer. |
+| `Task HandleAsync(TEvent args)` | Called by `EventsConsumer.RaiseAsync` with the raised event. The returned task is awaited by the consumer. |
 
 ## Examples
 
@@ -149,7 +144,7 @@ using CrispyWaffle.Log;
 
 var @event = new TestDoneEvent(Guid.NewGuid(), "Sample test");
 EventsConsumer.Raise(@event);
-await EventsConsumer.RaiseAsync(@event); // Returns once LogDoneEvent.HandleAsync has started.
+await EventsConsumer.RaiseAsync(@event); // Returns once LogDoneEvent.HandleAsync has finished.
 
 public sealed class TestDoneEvent : IEvent
 {

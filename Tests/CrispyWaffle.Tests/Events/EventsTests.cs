@@ -24,6 +24,22 @@ public class EventsTests
     }
 
     [Fact]
+    public async Task RaiseAsyncPropagatesHandlerFailure()
+    {
+        var @event = new TestObjects.TestDoneEvent(Guid.NewGuid(), @"Sample test");
+        @event.OnHandle = async () =>
+        {
+            await Task.Yield();
+            throw new InvalidOperationException("handler failed");
+        };
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => EventsConsumer.RaiseAsync(@event)
+        );
+        Assert.Equal("handler failed", error.Message);
+        Assert.Equal("Sample test", @event.Text);
+    }
+
+    [Fact]
     public void ValidateRaiseEventWithException()
     {
         var @event = new TestObjects.ExceptionEvent(Guid.NewGuid());

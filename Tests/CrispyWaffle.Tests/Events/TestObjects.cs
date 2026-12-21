@@ -11,6 +11,8 @@ internal class TestObjects
     {
         public Guid Identifier { get; }
 
+        public Func<Task>? OnHandle { get; set; }
+
         public string Text { get; }
 
         public DateTime CreatedDateTIme { get; }
@@ -39,6 +41,9 @@ internal class TestObjects
 
         public async Task HandleAsync(TestDoneEvent args)
         {
+            if (args.OnHandle != null)
+                await args.OnHandle();
+
             await Task.Run(() =>
                 LogConsumer.Info(
                     @"Sample done action handled: {0} - {1} - {2:dd/MM/yyyy HH:mm:ss}",
