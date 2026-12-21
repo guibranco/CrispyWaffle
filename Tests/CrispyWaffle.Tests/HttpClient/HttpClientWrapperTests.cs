@@ -90,6 +90,52 @@ public class HttpClientWrapperTests
         thrown.Which.ResponseContent.Should().Be("missing");
     }
 
+    [Fact]
+    public async Task GetAsyncShouldPreserveTheLastTransientFailure()
+    {
+        using var first = Text(HttpStatusCode.ServiceUnavailable, "first");
+        using var last = Text(HttpStatusCode.ServiceUnavailable, "last");
+        using var handler = new StubHandler(first, last);
+        var options = CreateOptions();
+        options.RetryCount = 1;
+        var wrapper = CreateWrapper(handler, options);
+
+        var result = await wrapper.GetAsync<Sample>("items/1");
+
+        handler.Calls.Should().Be(2);
+        result.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+        result.Errors.Should().Contain("last");
+        Assert.Throws<ObjectDisposedException>(() => first.Content.ReadAsStream());
+    }
+
+    [Fact]
+    public async Task ExpiredRetryAfterAllowsRetry()
+    {
+        using var first = Text((HttpStatusCode)429, "wait");
+        first.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(
+            DateTimeOffset.UtcNow.AddMinutes(-1)
+        );
+        using var handler = new StubHandler(first, Text(HttpStatusCode.NotFound, "missing"));
+        var wrapper = CreateWrapper(handler, CreateOptions());
+        var result = await wrapper.GetAsync<Sample>("items/1");
+        Assert.Equal(HttpStatusCode.NotFound, result.StatusCode);
+        Assert.Equal(2, handler.Calls);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task InvalidUriPropagatesRegardlessOfRetryCount(int retries)
+    {
+        using var handler = new StubHandler();
+        var options = CreateOptions();
+        options.BaseAddress = null;
+        options.RetryCount = retries;
+        var wrapper = CreateWrapper(handler, options);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => wrapper.GetAsync<Sample>("relative"));
+        Assert.Equal(0, handler.Calls);
+    }
+
     private static HttpRequestOptions CreateOptions() =>
         new()
         {

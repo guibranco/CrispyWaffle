@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -21,7 +22,7 @@ internal static class RetryPolicy
     /// <param name="maxDelayMs">The maximum delay, in milliseconds, to wait before the next attempt.</param>
     /// <param name="ct">A token to cancel the operation.</param>
     /// <returns>
-    /// A tuple holding the response when one that does not need to be retried is received;
+    /// A tuple holding the response when retries are exhausted or unnecessary;
     /// otherwise a <c>null</c> response and the last exception caught, if any.
     /// </returns>
     public static async Task<(HttpResponseMessage? Response, Exception? Exception)> ExecuteAsync(
@@ -39,7 +40,7 @@ internal static class RetryPolicy
                 var r = await action(ct).ConfigureAwait(false);
                 return (r, null);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (IsTransientException(ex))
             {
                 return (null, ex);
             }
@@ -54,7 +55,7 @@ internal static class RetryPolicy
             {
                 var response = await action(ct).ConfigureAwait(false);
 
-                if (!ShouldRetryResponse(response))
+                if (attempt == retryCount || !ShouldRetryResponse(response))
                 {
                     return (response, null);
                 }
@@ -67,9 +68,10 @@ internal static class RetryPolicy
                 {
                     var ra = GetRetryAfterDelay(response);
                     if (ra.HasValue)
-                        delay = Math.Min((int)ra.Value.TotalMilliseconds, maxDelayMs);
+                        delay = (int)Math.Max(0, Math.Min(ra.Value.TotalMilliseconds, maxDelayMs));
                 }
 
+                response.Dispose();
                 await Task.Delay(delay, ct).ConfigureAwait(false);
                 continue;
             }
@@ -110,7 +112,7 @@ internal static class RetryPolicy
     private static int ComputeDelay(int attempt, int baseDelayMs, int maxDelayMs, Random rnd)
     {
         // exponential backoff with jitter
-        // formula: min(maxDelay, base * 2^attempt) +/- jitter up to 20%
+        // formula: min(maxDelay, base * 2^attempt) +/- jitter up to 10%
         var exponential = baseDelayMs * (1 << Math.Min(attempt, 10)); // cap shift
         var capped = Math.Min(exponential, maxDelayMs);
         var jitter = (int)(capped * 0.2 * (rnd.NextDouble() - 0.5)); // ±10%
