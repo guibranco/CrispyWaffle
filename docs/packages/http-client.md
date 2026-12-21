@@ -64,14 +64,14 @@ delay  = max(0, capped + capped * 0.2 * (random[0,1) - 0.5))      // jitter of +
 
 With the defaults (`RetryBaseDelayMs = 200`, `MaxRetryDelayMs = 10000`) the waits are about 200 ms, 400 ms and 800 ms.
 
-For a `429` response with a `Retry-After` header (delta seconds or an HTTP date, read from response or content headers), the delay becomes `min(Retry-After, MaxRetryDelayMs)` with no jitter.
+For a `429` response with a `Retry-After` header (delta seconds or an HTTP date, read from response or content headers), the delay becomes `max(0, min(Retry-After, MaxRetryDelayMs))` with no jitter.
 
 Edge cases to be aware of:
 
-- If the last attempt still returns a retryable status, the policy waits one more delay and then reports "no response". The result has `StatusCode = null` and no body, so the final `5xx`/`429` status is not visible to the caller.
-- If `RetryCount <= 0`, the request is sent once and **any** exception is captured into a failed result (or an `HttpClientException` when `ThrowOnError` is `true`), rather than propagating.
+- The last response is returned without another delay, including for 5xx, 408 and 429. Intermediate responses are disposed before waiting.
+- A retry count of zero or less makes one attempt. Non-transient exceptions propagate for every retry count.
 - Cancelling the `CancellationToken` while a retry is pending throws `TaskCanceledException` from the delay. If cancellation hits the final attempt, the call returns a failed "no response" result instead.
-- A `Retry-After` date in the past produces a negative delay, and `Task.Delay` throws `ArgumentOutOfRangeException`.
+- A `Retry-After` date in the past allows an immediate retry.
 
 ### Per-request options
 
@@ -226,7 +226,7 @@ Thrown with these messages:
 | `HTTP request failed after retries` | No usable response after all attempts | `null` | Last exception, if any |
 | `Failed to read response content` | Reading the body threw | Response status | The read exception |
 | `Failed to deserialize response to <T>` | 2xx body could not be deserialized | Response status | The deserialization exception |
-| `HTTP request failed with <code>` | Non-2xx, non-retryable status | Response status | `null` |
+| `HTTP request failed with <code>` | Final non-2xx status | Response status | `null` |
 
 ## Examples
 
