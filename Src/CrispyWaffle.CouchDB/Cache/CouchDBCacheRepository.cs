@@ -576,7 +576,7 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             }
 
             var clientDB = await ResolveDatabase<T>().ConfigureAwait(false);
-            await UpsertDocumentAsync(clientDB, value).ConfigureAwait(false);
+            await UpsertDocumentAsync(clientDB, value, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -627,7 +627,7 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             value.SubKey = subKey.Trim();
 
             var clientDB = await ResolveDatabase<T>().ConfigureAwait(false);
-            await UpsertDocumentAsync(clientDB, value).ConfigureAwait(false);
+            await UpsertDocumentAsync(clientDB, value, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -962,7 +962,7 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             }
 
             var db = await ResolveDatabase<T>(BaseDatabaseName).ConfigureAwait(false);
-            await UpsertDocumentAsync(db, value).ConfigureAwait(false);
+            await UpsertDocumentAsync(db, value, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -999,7 +999,7 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             value.Key = key.Trim();
             value.SubKey = subKey.Trim();
             var db = await ResolveDatabase<T>(BaseDatabaseName).ConfigureAwait(false);
-            await UpsertDocumentAsync(db, value).ConfigureAwait(false);
+            await UpsertDocumentAsync(db, value, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -1021,32 +1021,47 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
 
     private static async Task UpsertDocumentAsync<T>(
         CouchDatabase<T> db,
-        T value
+        T value,
+        CancellationToken cancellationToken
     )
         where T : CouchDBCacheDocument
     {
         // Only retry conflicts when this method derived the revision from an existing
         // document. A caller-supplied Rev is a concurrency check and must surface conflicts.
+        var originalRevision = value.Rev;
         var derivedRevision = string.IsNullOrEmpty(value.Rev);
         if (derivedRevision)
         {
             value.Rev = await FindRevisionOrDefaultAsync(db, value.Id).ConfigureAwait(false);
         }
 
-        for (var attempt = 0; ; attempt++)
+        try
         {
-            try
+            for (var attempt = 0; ; attempt++)
             {
-                await db.CreateOrUpdateAsync(value).ConfigureAwait(false);
-                return;
+                try
+                {
+                    await db.CreateOrUpdateAsync(value).ConfigureAwait(false);
+                    return;
+                }
+                catch (CouchConflictException) when (
+                    derivedRevision && attempt < MaxUpsertConflictRetries
+                )
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    value.Rev = await FindRevisionOrDefaultAsync(db, value.Id)
+                        .ConfigureAwait(false);
+                }
             }
-            catch (CouchConflictException) when (
-                derivedRevision && attempt < MaxUpsertConflictRetries
-            )
+        }
+        catch
+        {
+            if (derivedRevision)
             {
-                value.Rev = await FindRevisionOrDefaultAsync(db, value.Id)
-                    .ConfigureAwait(false);
+                value.Rev = originalRevision;
             }
+
+            throw;
         }
     }
 
@@ -1059,11 +1074,11 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
         try
         {
             var existing = await db.FindAsync(id).ConfigureAwait(false);
-            return existing?.Rev ?? string.Empty;
+            return existing?.Rev;
         }
         catch (CouchNotFoundException)
         {
-            return string.Empty;
+            return null;
         }
     }
 }
