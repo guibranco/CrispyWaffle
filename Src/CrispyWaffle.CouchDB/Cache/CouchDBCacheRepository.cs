@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using CouchDB.Driver;
+using CouchDB.Driver.Exceptions;
 using CouchDB.Driver.Extensions;
 using CrispyWaffle.Cache;
 using CrispyWaffle.CouchDB.Utils.Communications;
@@ -16,10 +18,14 @@ namespace CrispyWaffle.CouchDB.Cache;
 /// </summary>
 public class CouchDBCacheRepository : ICacheRepository, IDisposable
 {
+    private const string BaseDatabaseName = "couchdbcachedocuments";
+    private const int MaxUpsertConflictRetries = 3;
+
     /// <summary>
     /// The connector.
     /// </summary>
     private readonly CouchDBConnector _connector;
+    private readonly bool _ownsConnector;
 
     /// <summary>
     /// Gets or sets a value indicating whether [should propagate exceptions].
@@ -31,7 +37,19 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
     /// Initializes a new instance of the <see cref="CouchDBCacheRepository"/> class.
     /// </summary>
     /// <param name="connector">The connector.</param>
-    public CouchDBCacheRepository(CouchDBConnector connector) => _connector = connector;
+    public CouchDBCacheRepository(CouchDBConnector connector)
+        : this(connector, false) { }
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CouchDBCacheRepository"/> class.
+    /// </summary>
+    /// <param name="connector">The connector.</param>
+    /// <param name="ownsConnector">Whether this repository owns and should dispose the connector.</param>
+    public CouchDBCacheRepository(CouchDBConnector connector, bool ownsConnector)
+    {
+        _connector = connector;
+        _ownsConnector = ownsConnector;
+    }
 
     /// <summary>
     /// Retrieves the count of documents of type <typeparamref name="T"/> in the CouchDB database.
@@ -101,9 +119,8 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             return default;
         }
 
-        var result = await GetSpecificAsync<CouchDBCacheDocument>(key);
-
-        return (T)(object)result;
+        return await GetSpecificByRuntimeTypeAsync<T>(key, false, null, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -135,9 +152,8 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             return default;
         }
 
-        var result = await GetSpecificAsync<CouchDBCacheDocument>(key, subKey, cancellationToken);
-
-        return (T)(object)result;
+        return await GetSpecificByRuntimeTypeAsync<T>(key, true, subKey, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -164,7 +180,28 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             var doc = await clientDb.FindAsync(key);
             if (doc != default && doc.ExpiresAt != default && doc.ExpiresAt <= DateTime.UtcNow)
             {
-                await RemoveSpecificAsync<T>(key, cancellationToken).ConfigureAwait(false);
+                // Delete the revision that was read: if another writer renewed the document in the
+                // meantime, CouchDB rejects this stale delete with a conflict instead of losing the renewal.
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await clientDb.DeleteAsync(doc).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    LogConsumer.Error($"Failed to delete expired document with key: {key}", e);
+                    if (ShouldPropagateExceptions)
+                    {
+                        throw;
+                    }
+
+                    LogConsumer.Handle(e);
+                }
+
                 return default;
             }
 
@@ -214,7 +251,30 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
 
             if (doc != default && doc.ExpiresAt != default && doc.ExpiresAt <= DateTime.UtcNow)
             {
-                await RemoveSpecificAsync<T>(key, subKey, cancellationToken).ConfigureAwait(false);
+                // Delete the revision that was read so a concurrent renewal is not removed.
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await client.DeleteAsync(doc).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    LogConsumer.Error(
+                        $"Failed to delete expired document with key: {key} and sub key: {subKey}",
+                        e
+                    );
+                    if (ShouldPropagateExceptions)
+                    {
+                        throw;
+                    }
+
+                    LogConsumer.Handle(e);
+                }
+
                 return default;
             }
 
@@ -401,12 +461,33 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
         CancellationToken cancellationToken = default
     )
     {
-        if (!typeof(CouchDBCacheDocument).IsAssignableFrom(typeof(T)))
+        try
         {
-            return;
-        }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!typeof(CouchDBCacheDocument).IsAssignableFrom(typeof(T)))
+            {
+                return;
+            }
 
-        await SetSpecificAsync((CouchDBCacheDocument)(object)value, key, ttl, cancellationToken);
+            await SetCacheByRuntimeTypeAsync(value, key, false, null, ttl, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            LogConsumer.Warning($"Operation cancelled while setting document with key: {key}");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogConsumer.Error(
+                $"Failed to set cache item with key: '{key}', type: {typeof(T).Name}",
+                ex
+            );
+            if (ShouldPropagateExceptions)
+            {
+                throw;
+            }
+        }
     }
 
     /// <summary>
@@ -440,12 +521,7 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
                 return;
             }
 
-            await SetSpecificAsync(
-                    (CouchDBCacheDocument)(object)value,
-                    key,
-                    subKey,
-                    cancellationToken
-                )
+            await SetCacheByRuntimeTypeAsync(value, key, true, subKey, null, cancellationToken)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -500,7 +576,7 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             }
 
             var clientDB = await ResolveDatabase<T>().ConfigureAwait(false);
-            await clientDB.CreateAsync(value);
+            await UpsertDocumentAsync(clientDB, value, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -542,11 +618,16 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (subKey == null)
+            {
+                throw new ArgumentNullException(nameof(subKey));
+            }
+
             value.Key = key.Trim();
             value.SubKey = subKey.Trim();
 
             var clientDB = await ResolveDatabase<T>().ConfigureAwait(false);
-            await clientDB.CreateOrUpdateAsync(value).ConfigureAwait(false);
+            await UpsertDocumentAsync(clientDB, value, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -576,19 +657,18 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var get = await GetAsync<CouchDBCacheDocument>(key, cancellationToken);
+            var get = await GetAsync<T>(key, cancellationToken).ConfigureAwait(false);
 
-            if (get != default)
+            if (!EqualityComparer<T>.Default.Equals(get, default))
             {
-                var value = (T)(object)get;
-                return (true, value);
+                return (true, get);
             }
         }
         catch (OperationCanceledException)
         {
             // Always propagate cancellation
-            LogConsumer.Warning($"Operation cancelled while setting document with key: {key}");
-            return (false, default(T));
+            LogConsumer.Warning($"Operation cancelled while getting document with key: {key}");
+            throw;
         }
         catch (Exception e)
         {
@@ -629,11 +709,10 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var get = await GetAsync<CouchDBCacheDocument>(key, subKey, cancellationToken);
-            if (get != default)
+            var get = await GetAsync<T>(key, subKey, cancellationToken).ConfigureAwait(false);
+            if (!EqualityComparer<T>.Default.Equals(get, default))
             {
-                var value = (T)(object)get;
-                return (true, value);
+                return (true, get);
             }
         }
         catch (OperationCanceledException)
@@ -681,7 +760,13 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             var document = await GetAsync<CouchDBCacheDocument>(key, cancellationToken)
                 .ConfigureAwait(false);
 
-            return document?.TTL ?? TimeSpan.Zero;
+            if (document == null || document.ExpiresAt == default)
+            {
+                return TimeSpan.Zero;
+            }
+
+            var remaining = document.ExpiresAt - DateTime.UtcNow;
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
         }
         catch (OperationCanceledException)
         {
@@ -725,23 +810,276 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
 
         return !(await _connector.CouchDBClient.GetDatabasesNamesAsync()).Contains(dbName)
             ? await _connector.CouchDBClient.CreateDatabaseAsync<T>(dbName)
-            : _connector.CouchDBClient.GetDatabase<T>();
+            : _connector.CouchDBClient.GetDatabase<T>(dbName);
     }
 
     /// <summary>
     /// Releases the resources used by the current instance of the class.
     /// </summary>
     /// <remarks>
-    /// This method is part of the IDisposable interface implementation. It is responsible for
-    /// cleaning up any resources that the instance may be holding onto, such as unmanaged resources
-    /// or other disposable objects. The method calls the Dispose method on the _connector object
-    /// to ensure that any resources it holds are also released. After disposing of the resources,
-    /// it suppresses the finalization of the current object to optimize garbage collection.
-    /// This method should be called when the object is no longer needed to prevent resource leaks.
+    /// This method is part of the IDisposable interface implementation. The injected connector is
+    /// only disposed when the repository owns it: pass <c>ownsConnector: true</c> to the
+    /// constructor when the repository creates or owns the connector, or dispose the connector
+    /// yourself when using the default constructor. After disposing of its own resources, the
+    /// method suppresses finalization of the current object to optimize garbage collection.
     /// </remarks>
     public void Dispose()
     {
-        _connector.Dispose();
+        if (_ownsConnector)
+        {
+            _connector.Dispose();
+        }
+
         GC.SuppressFinalize(this);
+    }
+
+    private async Task<T> GetSpecificByRuntimeTypeAsync<T>(
+        string key,
+        bool hasSubKey,
+        string subKey,
+        CancellationToken cancellationToken
+    )
+    {
+        var method = typeof(CouchDBCacheRepository)
+            .GetMethod(
+                nameof(GetCacheAsync),
+                BindingFlags.Instance | BindingFlags.NonPublic
+            )
+            !.MakeGenericMethod(typeof(T));
+        var arguments = new object[] { key, hasSubKey, subKey, cancellationToken };
+        var task = (Task<T>)method.Invoke(this, arguments);
+        return await task.ConfigureAwait(false);
+    }
+
+    private async Task<T> GetCacheAsync<T>(
+        string key,
+        bool hasSubKey,
+        string subKey,
+        CancellationToken cancellationToken
+    )
+        where T : CouchDBCacheDocument
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var db = await ResolveDatabase<T>(BaseDatabaseName).ConfigureAwait(false);
+            var doc = hasSubKey
+                ? db.Where(x => x.Key == key && x.SubKey == subKey).FirstOrDefault()
+                : await db.FindAsync(key).ConfigureAwait(false);
+            if (
+                doc != default
+                && doc.ExpiresAt != default
+                && doc.ExpiresAt <= DateTime.UtcNow
+            )
+            {
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await db.DeleteAsync(doc).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception e)
+                {
+                    LogConsumer.Error($"Failed to delete expired document with key: {key}", e);
+                    if (ShouldPropagateExceptions)
+                    {
+                        throw;
+                    }
+
+                    LogConsumer.Handle(e);
+                }
+
+                return default;
+            }
+
+            return doc;
+        }
+        catch (OperationCanceledException)
+        {
+            LogConsumer.Warning(
+                $"Operation cancelled while getting document with key: {key}"
+            );
+            throw;
+        }
+        catch (Exception e)
+        {
+            if (ShouldPropagateExceptions)
+            {
+                throw;
+            }
+
+            LogConsumer.Handle(e);
+        }
+
+        throw new InvalidOperationException($"Unable to get the item with key: {key}");
+    }
+
+    private async Task SetCacheByRuntimeTypeAsync<T>(
+        T value,
+        string key,
+        bool hasSubKey,
+        string subKey,
+        TimeSpan? ttl,
+        CancellationToken cancellationToken
+    )
+    {
+        var runtimeType = value.GetType();
+        var method = typeof(CouchDBCacheRepository)
+            .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
+            .Single(m =>
+                m.Name == nameof(SetCacheAsync)
+                && m.GetParameters().Length == 4
+                && m.GetParameters()[2].ParameterType
+                    == (hasSubKey ? typeof(string) : typeof(TimeSpan?))
+            )
+            .MakeGenericMethod(runtimeType);
+        var arguments = hasSubKey
+            ? new object[] { value, key, subKey, cancellationToken }
+            : new object[] { value, key, ttl, cancellationToken };
+
+        await ((Task)method.Invoke(this, arguments)).ConfigureAwait(false);
+    }
+
+    private async Task SetCacheAsync<T>(
+        T value,
+        string key,
+        TimeSpan? ttl,
+        CancellationToken cancellationToken
+    )
+        where T : CouchDBCacheDocument
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            value.Key = key;
+            if (ttl != null)
+            {
+                value.TTL = ttl.Value;
+                value.ExpiresAt = DateTime.UtcNow.Add(ttl.Value);
+            }
+
+            var db = await ResolveDatabase<T>(BaseDatabaseName).ConfigureAwait(false);
+            await UpsertDocumentAsync(db, value, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            LogConsumer.Warning($"Operation cancelled while setting document with key: {key}");
+            throw;
+        }
+        catch (Exception e)
+        {
+            if (ShouldPropagateExceptions)
+            {
+                throw;
+            }
+
+            LogConsumer.Handle(e);
+        }
+    }
+
+    private async Task SetCacheAsync<T>(
+        T value,
+        string key,
+        string subKey,
+        CancellationToken cancellationToken
+    )
+        where T : CouchDBCacheDocument
+    {
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (subKey == null)
+            {
+                throw new ArgumentNullException(nameof(subKey));
+            }
+
+            value.Key = key.Trim();
+            value.SubKey = subKey.Trim();
+            var db = await ResolveDatabase<T>(BaseDatabaseName).ConfigureAwait(false);
+            await UpsertDocumentAsync(db, value, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            LogConsumer.Warning(
+                $"Operation cancelled while setting document with key: {key}, subKey: {subKey}"
+            );
+            throw;
+        }
+        catch (Exception e)
+        {
+            if (ShouldPropagateExceptions)
+            {
+                throw;
+            }
+
+            LogConsumer.Handle(e);
+        }
+    }
+
+    private static async Task UpsertDocumentAsync<T>(
+        CouchDatabase<T> db,
+        T value,
+        CancellationToken cancellationToken
+    )
+        where T : CouchDBCacheDocument
+    {
+        // Only retry conflicts when this method derived the revision from an existing
+        // document. A caller-supplied Rev is a concurrency check and must surface conflicts.
+        var originalRevision = value.Rev;
+        var derivedRevision = string.IsNullOrEmpty(value.Rev);
+        if (derivedRevision)
+        {
+            value.Rev = await FindRevisionOrDefaultAsync(db, value.Id).ConfigureAwait(false);
+        }
+
+        try
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await db.CreateOrUpdateAsync(value).ConfigureAwait(false);
+                    return;
+                }
+                catch (CouchConflictException) when (
+                    derivedRevision && attempt < MaxUpsertConflictRetries
+                )
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    value.Rev = await FindRevisionOrDefaultAsync(db, value.Id)
+                        .ConfigureAwait(false);
+                }
+            }
+        }
+        catch
+        {
+            if (derivedRevision)
+            {
+                value.Rev = originalRevision;
+            }
+
+            throw;
+        }
+    }
+
+    private static async Task<string> FindRevisionOrDefaultAsync<T>(
+        CouchDatabase<T> db,
+        string id
+    )
+        where T : CouchDBCacheDocument
+    {
+        try
+        {
+            var existing = await db.FindAsync(id).ConfigureAwait(false);
+            return existing?.Rev;
+        }
+        catch (CouchNotFoundException)
+        {
+            return null;
+        }
     }
 }
