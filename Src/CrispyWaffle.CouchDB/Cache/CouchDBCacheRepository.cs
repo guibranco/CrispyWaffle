@@ -1041,6 +1041,7 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
             {
                 try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     await db.CreateOrUpdateAsync(value).ConfigureAwait(false);
                     return;
                 }

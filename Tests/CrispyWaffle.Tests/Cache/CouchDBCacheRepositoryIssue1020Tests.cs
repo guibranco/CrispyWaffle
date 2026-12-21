@@ -297,6 +297,47 @@ public class CouchDBCacheRepositoryIssue1020Tests
     }
 
     [Fact]
+    public async Task SetAsyncStopsRetryAndRestoresRevisionWhenCancelledDuringRevisionLookup()
+    {
+        using var httpTest = new HttpTest();
+        var expiresAt = DateTime.UtcNow.AddMinutes(5);
+        using var cancellationSource = new CancellationTokenSource();
+        httpTest.RespondWithJson(new[] { "couchdbcachedocuments" });
+        httpTest.RespondWithJson(DocumentJson("car-key", expiresAt));
+        httpTest.RespondWith(
+            "{\"error\":\"conflict\",\"reason\":\"Document update conflict.\"}",
+            409
+        );
+        httpTest.RespondWithJson(DocumentJson("car-key", expiresAt, "2-b"));
+        httpTest.RespondWithJson(new { ok = true, id = "car-key", rev = "3-c" });
+        int documentReads = 0;
+        httpTest.Settings.AfterCall = call =>
+        {
+            if (
+                call.Request.Method == HttpMethod.Get
+                && call.Request.RequestUri.AbsolutePath.EndsWith("/car-key", StringComparison.Ordinal)
+                && Interlocked.Increment(ref documentReads) == 2
+            )
+            {
+                cancellationSource.Cancel();
+            }
+        };
+        var repository = CreateRepository(propagate: true);
+        var document = new Issue1020Car("NewMaker");
+
+        Func<Task> act = async () =>
+            await repository.SetAsync(
+                document,
+                "car-key",
+                cancellationToken: cancellationSource.Token
+            );
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        httpTest.CallLog.Count(call => call.Request.Method == HttpMethod.Put).Should().Be(1);
+        document.Rev.Should().BeNull();
+    }
+
+    [Fact]
     public async Task SetAsyncStopsConflictRetriesWhenCancelled()
     {
         using var httpTest = new HttpTest();
