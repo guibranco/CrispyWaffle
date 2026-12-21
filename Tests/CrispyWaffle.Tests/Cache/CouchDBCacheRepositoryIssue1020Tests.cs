@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using CouchDB.Driver;
+using CouchDB.Driver.Exceptions;
 using CrispyWaffle.CouchDB.Cache;
 using CrispyWaffle.CouchDB.Utils.Communications;
 using FluentAssertions;
@@ -24,12 +25,16 @@ public class CouchDBCacheRepositoryIssue1020Tests
         };
     }
 
-    private static Dictionary<string, object> DocumentJson(string key, DateTime expiresAt)
+    private static Dictionary<string, object> DocumentJson(
+        string key,
+        DateTime expiresAt,
+        string rev = "1-test"
+    )
     {
         return new Dictionary<string, object>
         {
             ["_id"] = key,
-            ["_rev"] = "1-test",
+            ["_rev"] = rev,
             ["Key"] = key,
             ["Maker"] = "Maker",
             ["TTL"] = "00:10:00",
@@ -209,6 +214,52 @@ public class CouchDBCacheRepositoryIssue1020Tests
         var put = httpTest.CallLog.Single(call => call.Request.Method == HttpMethod.Put);
         put.RequestBody.Should().Contain("\"_rev\":\"1-test\"");
         put.RequestBody.Should().Contain("\"maker\":\"NewMaker\"");
+    }
+
+    [Fact]
+    public async Task SetAsyncConflictRefreshesDerivedRevisionAndRetries()
+    {
+        using var httpTest = new HttpTest();
+        var expiresAt = DateTime.UtcNow.AddMinutes(5);
+        httpTest.RespondWithJson(new[] { "couchdbcachedocuments" });
+        httpTest.RespondWithJson(DocumentJson("car-key", expiresAt));
+        httpTest.RespondWith(
+            "{\"error\":\"conflict\",\"reason\":\"Document update conflict.\"}",
+            409
+        );
+        httpTest.RespondWithJson(DocumentJson("car-key", expiresAt, "2-b"));
+        httpTest.RespondWithJson(new { ok = true, id = "car-key", rev = "3-c" });
+        var repository = CreateRepository(propagate: true);
+
+        await repository.SetAsync(new Issue1020Car("NewMaker"), "car-key");
+
+        var puts = httpTest.CallLog
+            .Where(call => call.Request.Method == HttpMethod.Put)
+            .ToList();
+        puts.Should().HaveCount(2);
+        puts[0].RequestBody.Should().Contain("\"_rev\":\"1-test\"");
+        puts[1].RequestBody.Should().Contain("\"_rev\":\"2-b\"");
+    }
+
+    [Fact]
+    public async Task SetSpecificAsyncConflictWithCallerRevisionIsNotRetried()
+    {
+        using var httpTest = new HttpTest();
+        httpTest.RespondWithJson(new[] { "issue1020cars" });
+        httpTest.RespondWith(
+            "{\"error\":\"conflict\",\"reason\":\"Document update conflict.\"}",
+            409
+        );
+        var repository = CreateRepository(propagate: true);
+        var document = new Issue1020Car("NewMaker") { Rev = "caller-rev" };
+
+        Func<Task> act = async () => await repository.SetSpecificAsync(document, "car-key");
+
+        await act.Should().ThrowAsync<CouchConflictException>();
+        httpTest.CallLog
+            .Count(call => call.Request.Method == HttpMethod.Put)
+            .Should()
+            .Be(1);
     }
 }
 

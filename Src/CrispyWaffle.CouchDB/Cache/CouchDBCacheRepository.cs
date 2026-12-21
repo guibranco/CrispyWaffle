@@ -19,6 +19,7 @@ namespace CrispyWaffle.CouchDB.Cache;
 public class CouchDBCacheRepository : ICacheRepository, IDisposable
 {
     private const string BaseDatabaseName = "couchdbcachedocuments";
+    private const int MaxUpsertConflictRetries = 3;
 
     /// <summary>
     /// The connector.
@@ -1024,19 +1025,45 @@ public class CouchDBCacheRepository : ICacheRepository, IDisposable
     )
         where T : CouchDBCacheDocument
     {
-        if (string.IsNullOrEmpty(value.Rev))
+        // Only retry conflicts when this method derived the revision from an existing
+        // document. A caller-supplied Rev is a concurrency check and must surface conflicts.
+        var derivedRevision = string.IsNullOrEmpty(value.Rev);
+        if (derivedRevision)
+        {
+            value.Rev = await FindRevisionOrDefaultAsync(db, value.Id).ConfigureAwait(false);
+        }
+
+        for (var attempt = 0; ; attempt++)
         {
             try
             {
-                var existing = await db.FindAsync(value.Id).ConfigureAwait(false);
-                if (existing != null)
-                {
-                    value.Rev = existing.Rev;
-                }
+                await db.CreateOrUpdateAsync(value).ConfigureAwait(false);
+                return;
             }
-            catch (CouchNotFoundException) { }
+            catch (CouchConflictException) when (
+                derivedRevision && attempt < MaxUpsertConflictRetries
+            )
+            {
+                value.Rev = await FindRevisionOrDefaultAsync(db, value.Id)
+                    .ConfigureAwait(false);
+            }
         }
+    }
 
-        await db.CreateOrUpdateAsync(value).ConfigureAwait(false);
+    private static async Task<string> FindRevisionOrDefaultAsync<T>(
+        CouchDatabase<T> db,
+        string id
+    )
+        where T : CouchDBCacheDocument
+    {
+        try
+        {
+            var existing = await db.FindAsync(id).ConfigureAwait(false);
+            return existing?.Rev ?? string.Empty;
+        }
+        catch (CouchNotFoundException)
+        {
+            return string.Empty;
+        }
     }
 }
