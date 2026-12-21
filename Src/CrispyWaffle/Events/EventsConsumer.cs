@@ -46,20 +46,23 @@ public static class EventsConsumer
     /// <remarks>
     /// This method resolves all asynchronous event handlers for the specified event type
     /// and calls their <see cref="IEventHandlerAsync{TEvent}.HandleAsync(TEvent)"/> method.
-    /// Handler tasks may overlap. The returned task waits for all handlers and propagates failures.
+    /// Handlers are resolved on the thread pool before invocation. Handler tasks may overlap. The returned task waits for all handlers and propagates failures.
     /// </remarks>
-    public static async Task RaiseAsync<TEvent>(TEvent @event)
+    public static Task RaiseAsync<TEvent>(TEvent @event)
         where TEvent : IEvent
     {
-        var handlers = ServiceLocator.ResolveAll<IEventHandlerAsync<TEvent>>();
-        await Task.WhenAll(
-            handlers.Select(async handler =>
-            {
-                LogConsumer.Trace(
-                    $"Calling {handler.GetType().FullName} for event {@event.GetType().FullName}"
-                );
-                await handler.HandleAsync(@event).ConfigureAwait(false);
-            })
-        ).ConfigureAwait(false);
+        return Task.Run(() =>
+        {
+            var handlers = ServiceLocator.ResolveAll<IEventHandlerAsync<TEvent>>().ToArray();
+            return Task.WhenAll(
+                handlers.Select(async handler =>
+                {
+                    LogConsumer.Trace(
+                        $"Calling {handler.GetType().FullName} for event {@event.GetType().FullName}"
+                    );
+                    await handler.HandleAsync(@event).ConfigureAwait(false);
+                })
+            );
+        });
     }
 }
