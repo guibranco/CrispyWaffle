@@ -144,7 +144,7 @@ public sealed record Todo(int Id, string Title, bool Completed);
 | `DeleteAsync(string url, HttpRequestOptions? options = null, CancellationToken cancellationToken = default)` | Sends `DELETE`. Returns `Task<HttpResponse<object?>>`; a JSON body is deserialized as `object` (a `JsonElement` with the default serializer). |
 | `Get<T>(url, options)` / `Post<TRequest, TResponse>(url, body, options)` / `Put<TRequest, TResponse>(url, body, options)` / `Delete(url, options)` | Synchronous versions that block on the async methods with `GetAwaiter().GetResult()`. No cancellation token. They can deadlock under a synchronization context; prefer the async methods. |
 
-`url` is either absolute or relative to `BaseAddress`. A relative URL with no base address throws `InvalidOperationException` from `HttpClient`, which is not retried and propagates (when `RetryCount > 0`).
+`url` is either absolute or relative to `BaseAddress`. A relative URL with no base address throws `InvalidOperationException` from `HttpClient`, which propagates without retrying for every `RetryCount` value, including zero.
 
 ### `HttpClientWrapper`
 
