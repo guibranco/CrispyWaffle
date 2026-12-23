@@ -1,7 +1,10 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using CrispyWaffle.Log;
+using CrispyWaffle.Log.Handlers;
 using CrispyWaffle.Scheduler;
+using NSubstitute;
 using Xunit;
 
 namespace CrispyWaffle.Tests.Scheduler;
@@ -11,7 +14,7 @@ public class JobRunnerTests
 {
     [Fact]
     public void ValidateJobRunnerEmptyScheduler() =>
-        Assert.Throws<ArgumentNullException>(() => new JobRunner(string.Empty, null));
+        Assert.Throws<ArgumentNullException>("schedule", () => new JobRunner(string.Empty, null));
 
     [Fact]
     public async Task ValidateJobRunner()
@@ -76,5 +79,56 @@ public class JobRunnerTests
         await Task.Delay(sleepMilliseconds);
 
         Assert.Equal(2, sampler.Counter);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ValidateJobExceptionIsHandledAndJobRunsAgain(bool handlerThrows)
+    {
+        var expected = new InvalidOperationException("Job failure");
+        var runs = 0;
+        var handled = 0;
+
+        var handler = Substitute.For<IExceptionHandler>();
+        handler
+            .When(h => h.Handle(expected))
+            .Do(_ =>
+            {
+                Interlocked.Increment(ref handled);
+
+                if (handlerThrows)
+                {
+                    throw new InvalidOperationException("Handler failure");
+                }
+            });
+
+        LogConsumer.SetHandler(handler);
+
+        try
+        {
+            var runner = new JobRunner("*", () =>
+            {
+                Interlocked.Increment(ref runs);
+                throw expected;
+            });
+
+            // Execute skips the run while the previous one is still finishing, so keep trying
+            var handledTwice = SpinWait.SpinUntil(
+                () =>
+                {
+                    runner.Execute(DateTime.Now);
+                    return Volatile.Read(ref handled) >= 2;
+                },
+                TimeSpan.FromSeconds(10)
+            );
+
+            Assert.True(handledTwice);
+            Assert.True(Volatile.Read(ref runs) >= 2);
+        }
+        finally
+        {
+            LogConsumer.SetHandler(new DefaultExceptionHandler());
+        }
     }
 }

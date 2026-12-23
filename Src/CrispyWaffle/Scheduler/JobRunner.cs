@@ -1,11 +1,15 @@
 ﻿using System;
+using System.Diagnostics;
 using System.Threading;
+using CrispyWaffle.Log;
+using ThreadState = System.Threading.ThreadState;
 
 namespace CrispyWaffle.Scheduler;
 
 /// <summary>
 /// Represents a job runner that manages the execution of a job based on a specified schedule.
 /// This class checks if the current time matches the scheduled cron expression and executes the associated action in a separate thread.
+/// Exceptions thrown by the action are passed to <see cref="LogConsumer.Handle(Exception)"/> and do not terminate the process.
 /// Implements the <see cref="IJobRunner"/> interface.
 /// </summary>
 /// <seealso cref="IJobRunner"/>
@@ -42,13 +46,13 @@ public class JobRunner : IJobRunner
     {
         if (string.IsNullOrWhiteSpace(schedule))
         {
-            throw new ArgumentNullException(schedule, "Schedule cannot be null or empty.");
+            throw new ArgumentNullException(nameof(schedule), "Schedule cannot be null or empty.");
         }
 
         _scheduler = new CronScheduler(schedule);
         _threadStart = threadStart
             ?? throw new ArgumentNullException(nameof(threadStart), "ThreadStart cannot be null.");
-        _thread = new Thread(threadStart);
+        _thread = new Thread(RunJob);
     }
 
     /// <summary>
@@ -73,8 +77,45 @@ public class JobRunner : IJobRunner
         }
 
         // Start a new thread to execute the job
-        _thread = new Thread(_threadStart);
+        _thread = new Thread(RunJob);
         _thread.Start();
+    }
+
+    /// <summary>
+    /// Runs the job action and handles any exception it throws.
+    /// An exception that leaves a thread's entry point terminates the process, so nothing may escape from this method.
+    /// </summary>
+    private void RunJob()
+    {
+        try
+        {
+            _threadStart();
+        }
+        catch (Exception exception)
+        {
+            HandleException(exception);
+        }
+    }
+
+    /// <summary>
+    /// Passes a job exception to the configured exception handler.
+    /// If the handler itself fails, both exceptions are written to <see cref="System.Diagnostics.Trace"/>.
+    /// </summary>
+    /// <param name="exception">The exception thrown by the job action.</param>
+    private static void HandleException(Exception exception)
+    {
+        try
+        {
+            LogConsumer.Handle(exception);
+        }
+        catch (Exception handlerException)
+        {
+            Trace.TraceError(
+                "Scheduled job failed: {0}. The exception handler also failed: {1}",
+                exception,
+                handlerException
+            );
+        }
     }
 
     /// <summary>

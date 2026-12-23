@@ -15,7 +15,9 @@ This module is a minimal minute-resolution timer that lives in the core package.
 
 **Matching.** Each `JobRunner` holds a `CronScheduler` built from its expression. `Execute` checks `CronScheduler.IsTime(dateTime)`; if the time does not match, nothing happens.
 
-**Threading.** When the time matches, the runner starts a new `Thread` for the delegate, unless the previous run of the same job is still in the `Running` or `WaitSleepJoin` state, in which case the run is skipped. Runs of the same job never overlap; different jobs run concurrently. Calls to `Execute` are serialized with a lock per runner. The job threads are ordinary foreground threads and nothing catches exceptions thrown by the delegate: an unhandled exception in a job terminates the process. Wrap the body of each job in `try`/`catch`.
+**Threading.** When the time matches, the runner starts a new `Thread` for the delegate, unless the previous run of the same job is still in the `Running` or `WaitSleepJoin` state, in which case the run is skipped. Runs of the same job never overlap; different jobs run concurrently. Calls to `Execute` are serialized with a lock per runner. The job threads are ordinary foreground threads.
+
+**Exceptions.** An exception thrown by the delegate is passed to `LogConsumer.Handle`, so it does not terminate the process, the other jobs keep running and the failed job runs again at its next match. If the exception handler itself throws, both exceptions are written to `System.Diagnostics.Trace`. The default handler only records exceptions in the providers added to it, so configure one to see job failures (see [Logging](logging.md#exceptions)). Catch exceptions inside the job when it needs its own handling, such as a retry.
 
 **Stopping.** `Stop()` stops the timer, so no new runs start. Jobs already running are not interrupted. `JobManager` does not implement `IDisposable`.
 
@@ -123,7 +125,7 @@ You normally create these through `JobManager.AddJob`. Create one directly to dr
 | Member | Description |
 |---|---|
 | `JobRunner(string schedule, ThreadStart threadStart)` | Builds a `CronScheduler` from `schedule`. Throws `ArgumentNullException` if `schedule` is null or whitespace or `threadStart` is null, `ArgumentOutOfRangeException` if `schedule` is not a valid expression. |
-| `Execute(DateTime dateTime)` | If `dateTime` matches the schedule and the previous run is not still running, starts the delegate on a new thread and returns immediately. Thread-safe. |
+| `Execute(DateTime dateTime)` | If `dateTime` matches the schedule and the previous run is not still running, starts the delegate on a new thread and returns immediately. Exceptions thrown by the delegate are passed to `LogConsumer.Handle`. Thread-safe. |
 
 ### `IScheduler`
 
@@ -178,27 +180,19 @@ using CrispyWaffle.Scheduler;
 
 var jobManager = new JobManager();
 
-jobManager.AddJob("*/5", () =>
-{
-    try
-    {
-        PurgeExpiredSessions();
-    }
-    catch (Exception ex)
-    {
-        LogConsumer.Handle(ex);
-    }
-});
+// Exceptions thrown by a job go to LogConsumer.Handle
+jobManager.AddJob("*/5", () => PurgeExpiredSessions());
 
+// Catch them yourself when the job needs its own handling
 jobManager.AddJob("0 3 * * 0", () =>
 {
     try
     {
         RebuildSearchIndex(); // 03:00 every Sunday
     }
-    catch (Exception ex)
+    catch (TimeoutException ex)
     {
-        LogConsumer.Handle(ex);
+        LogConsumer.Warning("Index rebuild timed out: {0}", ex.Message);
     }
 });
 
