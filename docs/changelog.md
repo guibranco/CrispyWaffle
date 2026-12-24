@@ -20,6 +20,10 @@
 - Stop `DuplicateReaders` copying the serialized XML, dispose each clone's
   stream with the clone, and document the whole-second and `int` range limits
   of the Unix timestamp round trip - [issue #1094][issue-1094]
+- **behaviour change:** an exception thrown by a job scheduled with `JobManager`
+  or `JobRunner` is now passed to `LogConsumer.Handle` instead of terminating
+  the process. Also report the correct parameter name when the `JobRunner`
+  schedule is empty - [issue #1014][issue-1014]
 
 ## Version 10.4 [2026-10-16]
 
@@ -91,6 +95,7 @@
   [pull request #599][pr-599]
 
 [logstream]: https://github.com/guibranco/logstream-server
+[issue-1014]: https://github.com/guibranco/CrispyWaffle/issues/1014
 [issue-1018]: https://github.com/guibranco/CrispyWaffle/issues/1018
 [issue-1033]: https://github.com/guibranco/CrispyWaffle/issues/1033
 [issue-1094]: https://github.com/guibranco/CrispyWaffle/issues/1094
