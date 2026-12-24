@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using CrispyWaffle.Log;
@@ -82,9 +83,13 @@ public class JobRunnerTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ValidateJobExceptionIsHandledAndJobRunsAgain(bool handlerThrows)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ValidateJobExceptionIsHandledAndJobRunsAgain(
+        bool handlerThrows,
+        bool traceListenerThrows
+    )
     {
         var expected = new InvalidOperationException("Job failure");
         var runs = 0;
@@ -102,6 +107,13 @@ public class JobRunnerTests
                     throw new InvalidOperationException("Handler failure");
                 }
             });
+
+        using var listener = new ThrowingTraceListener("Handler failure");
+
+        if (traceListenerThrows)
+        {
+            Trace.Listeners.Add(listener);
+        }
 
         LogConsumer.SetHandler(handler);
 
@@ -125,10 +137,35 @@ public class JobRunnerTests
 
             Assert.True(handledTwice);
             Assert.True(Volatile.Read(ref runs) >= 2);
+            Assert.Equal(traceListenerThrows, listener.HasThrown);
         }
         finally
         {
             LogConsumer.SetHandler(new DefaultExceptionHandler());
+            Trace.Listeners.Remove(listener);
+        }
+    }
+
+    /// <summary>
+    /// Throws only for messages with the given text, so tests running in parallel are not affected.
+    /// </summary>
+    private sealed class ThrowingTraceListener(string text) : TraceListener
+    {
+        private volatile bool _hasThrown;
+
+        public bool HasThrown => _hasThrown;
+
+        public override void Write(string message) => ThrowIfMatch(message);
+
+        public override void WriteLine(string message) => ThrowIfMatch(message);
+
+        private void ThrowIfMatch(string message)
+        {
+            if (message?.Contains(text, StringComparison.Ordinal) == true)
+            {
+                _hasThrown = true;
+                throw new InvalidOperationException("Listener failure");
+            }
         }
     }
 }

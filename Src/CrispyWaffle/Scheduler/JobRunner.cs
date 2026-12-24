@@ -110,11 +110,18 @@ public class JobRunner : IJobRunner
         }
         catch (Exception handlerException)
         {
-            Trace.TraceError(
-                "Scheduled job failed: {0}. The exception handler also failed: {1}",
-                exception,
-                handlerException
-            );
+            try
+            {
+                Trace.TraceError(
+                    "Scheduled job failed: {0}. The exception handler also failed: {1}",
+                    exception,
+                    handlerException
+                );
+            }
+            catch (Exception)
+            {
+                // A trace listener failed too. There is nowhere left to report to, and rethrowing would terminate the process.
+            }
         }
     }
 
