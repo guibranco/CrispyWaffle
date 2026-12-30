@@ -5,6 +5,10 @@ namespace CrispyWaffle.BackgroundJobs.Monitoring;
 /// <summary>
 /// Thread-safe named counters for background jobs.
 /// </summary>
+/// <remarks>
+/// The package records <c>enqueued</c>, <c>completed</c>, <c>failed</c> and <c>retried</c>.
+/// Applications can add their own counters.
+/// </remarks>
 public class JobMetrics
 {
     private readonly ConcurrentDictionary<string, long> _counters = new();

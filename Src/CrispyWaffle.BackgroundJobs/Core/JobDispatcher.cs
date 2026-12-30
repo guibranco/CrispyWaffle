@@ -1,5 +1,7 @@
 ﻿using System.Text.Json;
 using CrispyWaffle.BackgroundJobs.Abstractions;
+using CrispyWaffle.BackgroundJobs.Monitoring;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace CrispyWaffle.BackgroundJobs.Core;
 
@@ -11,6 +13,7 @@ public class JobDispatcher
     private readonly IServiceProvider _provider;
     private readonly BackgroundJobQueue? _queue;
     private readonly IJobStore? _store;
+    private readonly JobMetrics? _metrics;
     private readonly JobOptions _options;
 
     /// <summary>
@@ -30,6 +33,7 @@ public class JobDispatcher
         _provider = provider;
         _queue = queue;
         _store = store;
+        _metrics = provider.GetService<JobMetrics>();
         _options = options;
     }
 
@@ -39,7 +43,7 @@ public class JobDispatcher
     /// <param name="handlerName">The name the handler was registered under.</param>
     /// <param name="payload">The payload of the job. It is serialized to JSON.</param>
     /// <param name="maxAttempts">
-    /// The maximum number of executions when the handler keeps asking for a retry,
+    /// The maximum number of executions when the handler throws or keeps asking for a retry,
     /// or <c>null</c> to use <see cref="JobOptions.DefaultMaxAttempt"/>.
     /// </param>
     /// <param name="priority">The priority of the job.</param>
@@ -70,6 +74,8 @@ public class JobDispatcher
             _queue?.Enqueue(job);
         }
 
+        _metrics?.Increment("enqueued");
+
         return job.Id;
     }
 
@@ -80,7 +86,7 @@ public class JobDispatcher
     /// <param name="payload">The payload of the job. It is serialized to JSON.</param>
     /// <param name="delay">The time to wait before the job becomes due.</param>
     /// <param name="maxAttempts">
-    /// The maximum number of executions when the handler keeps asking for a retry,
+    /// The maximum number of executions when the handler throws or keeps asking for a retry,
     /// or <c>null</c> to use <see cref="JobOptions.DefaultMaxAttempt"/>.
     /// </param>
     /// <param name="priority">The priority of the job.</param>
@@ -111,6 +117,7 @@ public class JobDispatcher
         if (_store != null)
         {
             await _store.SaveAsync(job);
+            _metrics?.Increment("enqueued");
         }
         else
         {
@@ -121,6 +128,7 @@ public class JobDispatcher
                 {
                     await Task.Delay(delay);
                     _queue?.Enqueue(job);
+                    _metrics?.Increment("enqueued");
                 }
                 catch
                 { /* suppressed */

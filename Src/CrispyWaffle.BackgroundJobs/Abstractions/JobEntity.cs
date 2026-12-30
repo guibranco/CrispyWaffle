@@ -44,7 +44,7 @@ public class JobEntity
     public int Attempt { get; set; } = 0;
 
     /// <summary>
-    /// Gets or sets the maximum number of executions when the handler keeps asking for a retry.
+    /// Gets or sets the maximum number of executions when the handler throws or keeps asking for a retry.
     /// </summary>
     public int MaxAttempt { get; set; } = 3;
 
