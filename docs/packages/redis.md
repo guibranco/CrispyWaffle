@@ -59,7 +59,7 @@ Errors depend on `ShouldPropagateExceptions`, which defaults to `false`:
 - `GetAsync` throws `InvalidOperationException` when the key is missing. It also throws `InvalidOperationException` after logging a suppressed error, so a missing key and a failed call look the same to the caller.
 - The `TryGetAsync` overloads return `(false, default)` in both of those cases instead.
 
-`Dispose()` disposes the underlying `RedisConnector`. If several components share one connector, don't dispose the repository until all of them are done.
+`Dispose()` doesn't dispose the `RedisConnector` passed to the constructor, because other components can share it. Dispose the connector yourself when nothing uses it anymore.
 
 ### Pub/Sub log provider
 
@@ -204,18 +204,18 @@ After that, `await CacheManager.SetAsync("value", "my-key")`, `LogConsumer.Info(
 | `SetAsync<T>(T value, string key, TimeSpan? ttl = null, CancellationToken cancellationToken = default)` | Stores `value` under `key`, with an optional expiry. When the token can be canceled, it waits for the write or the cancellation, whichever comes first, and throws `OperationCanceledException` on cancellation. Returns `ValueTask`. |
 | `SetAsync<T>(T value, string key, string subKey, CancellationToken cancellationToken = default)` | Stores `value` as field `subKey` of the hash `key`. Throws `ArgumentException` when `key` or `subKey` is null or empty, and `ArgumentNullException` when `value` is `null` for a reference type. Returns `ValueTask`. |
 | `GetAsync<T>(string key, CancellationToken cancellationToken = default)` | Returns the value stored under `key`. Throws `ArgumentException` for an empty key, and `InvalidOperationException` ("Unable to get the item with key ...") when the key doesn't exist or a suppressed error occurred. Returns `ValueTask<T>`. |
-| `GetAsync<T>(string key, string subKey, CancellationToken cancellationToken = default)` | Currently ignores `subKey` and behaves like `GetAsync<T>(key)`. Because sub-key values are stored as hashes, reading them this way fails. Use `TryGetAsync<T>(key, subKey)` to read a hash field. |
+| `GetAsync<T>(string key, string subKey, CancellationToken cancellationToken = default)` | Returns the value of the hash field `subKey` in `key`. Throws `ArgumentException` for an empty key, and `InvalidOperationException` ("Unable to get the item with key ... and sub key ...") when the field doesn't exist or a suppressed error occurred. Returns `ValueTask<T>`. |
 | `TryGetAsync<T>(string key, CancellationToken cancellationToken = default)` | Returns `(true, value)` when `key` exists. Returns `(false, default)` when it doesn't, or when an error is suppressed. Throws `ArgumentException` for an empty key. |
 | `TryGetAsync<T>(string key, string subKey, CancellationToken cancellationToken = default)` | Returns `(true, value)` when the hash field `subKey` exists in `key`. Otherwise returns `(false, default)`. |
 | `RemoveAsync(string key, CancellationToken cancellationToken = default)` | Deletes `key` with `FireAndForget`. Returns `Task`. |
-| `RemoveAsync(string key, string subKey, CancellationToken cancellationToken = default)` | Deletes the hash field `subKey` from `key` with `FireAndForget`. The token isn't checked. |
+| `RemoveAsync(string key, string subKey, CancellationToken cancellationToken = default)` | Deletes the hash field `subKey` from `key` with `FireAndForget`. Returns `Task`. |
 | `TTLAsync(string key, CancellationToken cancellationToken = default)` | Returns the remaining time to live of `key`, or `TimeSpan.Zero` when the key doesn't exist, has no expiry, or an error is suppressed. |
 | `Clear()` | Flushes database 0 (`FLUSHDB`). Returns `Task`. |
 | `SetToDatabase<T>(T value, string key, int databaseNumber, TimeSpan? ttl = null, bool fireAndForget = false)` | Synchronously serializes `value` with the connector serializer and stores it under `key` in the given database. |
 | `GetFromDatabase<T>(string key, int databaseNumber)` | Synchronously reads and deserializes `key` from the given database. Throws `InvalidOperationException` when the key doesn't exist. |
 | `TryGetFromDatabase<T>(string key, int databaseNumber, out T value)` | Synchronous try-get from the given database. Returns `false` when the key doesn't exist. |
 | `RemoveFromDatabase(string key, int databaseNumber)` | Synchronously deletes `key` from the given database. |
-| `Dispose()` | Disposes the `RedisConnector` passed to the constructor. |
+| `Dispose()` | Doesn't dispose the `RedisConnector` passed to the constructor. |
 
 ### `PubSubRedisLogProvider`
 
