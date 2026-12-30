@@ -48,9 +48,9 @@ The receiver has no API to acknowledge messages. Pass `autoAck: true` unless you
 
 ### Log provider
 
-`RabbitMQLogProvider` implements `ILogProvider`. Its constructor connects synchronously, opens a channel and declares the connector's `DefaultExchangeName` as a durable fanout exchange. Log calls build a `LogMessage` (application, host, IP addresses, level, thread, and so on), serialize it as JSON and put it in an in-memory queue. A dedicated worker thread publishes the queued messages to the exchange with an empty routing key. Publish failures are written to `LogConsumer.Trace` and the message is dropped.
+`RabbitMQLogProvider` implements `ILogProvider`. Its constructor connects synchronously, opens a channel and declares the connector's `DefaultExchangeName` as a durable fanout exchange. Log calls build a `LogMessage` (application, host, IP addresses, level, thread, and so on), serialize it as JSON and put it in an in-memory queue. A dedicated worker thread publishes the queued messages to the exchange with an empty routing key. Publish failures are written to `System.Diagnostics.Trace`, not to `LogConsumer`, and the message is dropped.
 
-The worker thread is a foreground thread that only stops after the `CancellationToken` passed to the constructor is canceled, so cancel that token when your application shuts down or the process will not exit. The provider starts with no level enabled; call `SetLevel` before it writes anything.
+The worker is a background thread, so it does not keep the process alive. Call `Dispose` when your application shuts down: it publishes the messages still in the queue, waiting up to five seconds, then closes the channel and the connection. Canceling the `CancellationToken` passed to the constructor stops the worker and drops the queued messages. After either one, new log calls are ignored. The provider starts with no level enabled; call `SetLevel` before it writes anything.
 
 [![Logging pipeline](../images/diagrams/logging-pipeline.svg)](../images/diagrams/logging-pipeline.svg)
 
@@ -148,7 +148,7 @@ The class has `[ConnectionName("RabbitMQ")]`.
 | `Debug(category, message)` | Queues one message at debug level. |
 | `Debug(category, content, identifier)` | Queues `content` at debug level with `identifier` stored in `LogMessage.MessageIdentifier`. |
 | `Debug<T>(string category, T content, string identifier, SerializerFormat customFormat)` | Serializes `content` (with its `[Serializer]` format when `customFormat` is `None`, otherwise with `customFormat`) and queues it at debug level with `identifier`. `T` must be `class, new()`. |
-| `Dispose()` | Closes and disposes the channel. It does not stop the worker thread or close the connection. |
+| `Dispose()` | Publishes the messages still in the queue, waiting up to five seconds, stops the worker, then closes the channel and the connection. |
 
 ### `IQueuing`
 
@@ -287,7 +287,7 @@ cts.Cancel();
 
 ### Ship logs to RabbitMQ
 
-Register the provider with `LogConsumer`, enable levels, and cancel the token on shutdown.
+Register the provider with `LogConsumer`, enable levels, and dispose the provider on shutdown.
 
 ```csharp
 using System.Threading;
@@ -296,21 +296,18 @@ using CrispyWaffle.Log;
 using CrispyWaffle.RabbitMQ.Log;
 using CrispyWaffle.RabbitMQ.Utils.Communications;
 
-var cts = new CancellationTokenSource();
-
 var connector = new RabbitMQConnector(
     new Connection { Host = "localhost", Port = 5672 },
     "/",
     "my-app.logs"
 );
 
-var provider = new RabbitMQLogProvider(connector, cts.Token);
+var provider = new RabbitMQLogProvider(connector, CancellationToken.None);
 LogConsumer.AddProvider(provider).SetLevel(LogLevel.Production);
 
 LogConsumer.Info("Application started");
 
 // On shutdown:
-cts.Cancel();
 provider.Dispose();
 ```
 
