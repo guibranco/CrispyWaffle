@@ -44,7 +44,7 @@ After each send the wrapper writes a trace entry through `LogConsumer` with the 
 
 Each delivery is decoded as UTF-8 and raised through the `MessageReceived` event as a `MessageReceivedArgs` (queue name and body). The body is the raw string; deserialize it yourself. The event handler runs on the RabbitMQ consumer thread.
 
-With `autoAck: true`, the broker removes each message as soon as it is delivered. With `autoAck: false`, the receiver acknowledges each message after the `MessageReceived` handlers return. If a handler throws, or no handler is subscribed, the message stays unacknowledged and is redelivered when the channel closes. An `async void` handler returns at its first `await`, so the message is acknowledged before the rest of the handler runs. Deliveries that arrive while no handler is subscribed to `MessageReceived` are ignored. Exceptions in the background task (for example a failed connection) are not surfaced to the caller.
+With `autoAck: true`, the broker removes each message as soon as it is delivered. With `autoAck: false`, the receiver acknowledges each message after the `MessageReceived` handlers return. If a handler throws, or no handler is subscribed, the message stays unacknowledged and is redelivered when the channel closes. With `ReceiveFromExchange<T>` it is lost instead when the connection closes, because the server-named queue is exclusive and is deleted with it. An `async void` handler returns at its first `await`, so the message is acknowledged before the rest of the handler runs. Deliveries that arrive while no handler is subscribed to `MessageReceived` are ignored. Exceptions in the background task (for example a failed connection) are not surfaced to the caller.
 
 ### Log provider
 
