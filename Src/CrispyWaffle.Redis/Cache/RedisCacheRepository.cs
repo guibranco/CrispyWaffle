@@ -430,22 +430,29 @@ public class RedisCacheRepository : ICacheRepository, IDisposable
             throw new ArgumentException("Key cannot be null or empty", nameof(key));
         }
 
+        if (string.IsNullOrEmpty(subKey))
+        {
+            throw new ArgumentException("SubKey cannot be null or empty", nameof(subKey));
+        }
+
         try
         {
             // Early cancellation check
             cancellationToken.ThrowIfCancellationRequested();
 
-            // Check if the key exists in cache
-            var keyExists = await _cacheClient.Db0.ExistsAsync(key).ConfigureAwait(false);
+            // Check if the hash field exists in cache
+            var hashFieldExists = await _cacheClient
+                .Db0.HashExistsAsync(key, subKey)
+                .ConfigureAwait(false);
 
-            if (keyExists)
+            if (hashFieldExists)
             {
                 // Check for cancellation before expensive get operation
                 cancellationToken.ThrowIfCancellationRequested();
 
                 // Retrieve the value from cache
                 return await _cacheClient
-                    .Db0.GetAsync<T>(key, CommandFlags.PreferReplica)
+                    .Db0.HashGetAsync<T>(key, subKey, CommandFlags.PreferReplica)
                     .ConfigureAwait(false);
             }
         }
@@ -470,9 +477,14 @@ public class RedisCacheRepository : ICacheRepository, IDisposable
             HandleException(e);
         }
 
-        // Key doesn't exist or operation failed with exception suppression
+        // Hash field doesn't exist or operation failed with exception suppression
         throw new InvalidOperationException(
-            string.Format(CultureInfo.CurrentCulture, "Unable to get the item with key {0}", key)
+            string.Format(
+                CultureInfo.CurrentCulture,
+                "Unable to get the item with key {0} and sub key {1}",
+                key,
+                subKey
+            )
         );
     }
 
@@ -694,6 +706,8 @@ public class RedisCacheRepository : ICacheRepository, IDisposable
     {
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             await _cacheClient
                 .Db0.HashDeleteAsync(key, subKey, CommandFlags.FireAndForget)
                 .ConfigureAwait(false);
@@ -775,9 +789,8 @@ public class RedisCacheRepository : ICacheRepository, IDisposable
     /// <summary>
     /// Performs application-defined tasks associated with freeing, releasing, or resetting unmanaged resources.
     /// </summary>
-    public void Dispose()
-    {
-        _connector.Dispose();
-        GC.SuppressFinalize(this);
-    }
+    /// <remarks>
+    /// The <see cref="RedisConnector" /> passed to the constructor is not disposed, because the repository does not own it.
+    /// </remarks>
+    public void Dispose() => GC.SuppressFinalize(this);
 }

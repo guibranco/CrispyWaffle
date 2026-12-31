@@ -10,6 +10,7 @@ namespace CrispyWaffle.IntegrationTests.Cache.Redis;
 
 public class RedisCacheRepositoryTests : IDisposable
 {
+    private readonly RedisConnector _connector;
     private readonly RedisCacheRepository _repository;
 
     public RedisCacheRepositoryTests()
@@ -20,9 +21,9 @@ public class RedisCacheRepositoryTests : IDisposable
             : 6379;
         var password = Environment.GetEnvironmentVariable("REDIS_PASSWORD");
         var serializer = new TestJsonSerializer();
-        var connection = new RedisConnector(host, port, password, serializer);
+        _connector = new RedisConnector(host, port, password, serializer);
 
-        _repository = new RedisCacheRepository(connection);
+        _repository = new RedisCacheRepository(_connector);
     }
 
     [Fact]
@@ -67,6 +68,34 @@ public class RedisCacheRepositoryTests : IDisposable
         Assert.Contains("Unable to get the item with key", ex.Message);
     }
 
+    [Fact]
+    public async Task Should_Set_And_Get_Sub_Key_From_Redis()
+    {
+        var key = $"crispy:it:{Guid.NewGuid()}";
+        var value = "sub-key-value";
+
+        await _repository.SetAsync(value, key, "name");
+
+        // SetAsync with a sub-key uses CommandFlags.FireAndForget, so wait until the write is observable.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (
+            !(await _repository.TryGetAsync<string>(key, "name")).Success
+            && DateTime.UtcNow < deadline
+        )
+        {
+            await Task.Delay(50);
+        }
+
+        Assert.Equal(value, await _repository.GetAsync<string>(key, "name"));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            _repository.GetAsync<string>(key, "missing").AsTask()
+        );
+        Assert.Contains("Unable to get the item with key", ex.Message);
+
+        await _repository.RemoveAsync(key);
+    }
+
     private async Task<bool> WaitUntilRemovedAsync(string key, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;
@@ -95,6 +124,7 @@ public class RedisCacheRepositoryTests : IDisposable
         if (disposing)
         {
             _repository?.Dispose();
+            _connector?.Dispose();
         }
     }
 }
