@@ -47,7 +47,7 @@ public class MessageReceiver
     /// Starts receiving messages from a RabbitMQ queue.
     /// </summary>
     /// <typeparam name="T">The type of message to receive, which should implement <see cref="IQueuing"/>.</typeparam>
-    /// <param name="autoAck">If set to <c>true</c>, messages will be acknowledged automatically.</param>
+    /// <param name="autoAck"><c>true</c> to let the broker consider messages acknowledged on delivery; <c>false</c> to acknowledge each message after the <see cref="MessageReceived"/> handlers return.</param>
     /// <param name="cancellationToken">A <see cref="CancellationToken"/> to allow cancellation of the operation.</param>
     /// <remarks>
     /// This method will begin a background task to receive messages from the specified queue.
@@ -68,7 +68,7 @@ public class MessageReceiver
     /// Starts receiving messages from a RabbitMQ exchange.
     /// </summary>
     /// <typeparam name="T">The type of message to receive, which should implement <see cref="IQueuing"/>.</typeparam>
-    /// <param name="autoAck">If set to <c>true</c>, messages will be acknowledged automatically.</param>
+    /// <param name="autoAck"><c>true</c> to let the broker consider messages acknowledged on delivery; <c>false</c> to acknowledge each message after the <see cref="MessageReceived"/> handlers return.</param>
     /// <param name="cancellationToken">A <see cref="CancellationToken"/> to allow cancellation of the operation.</param>
     /// <remarks>
     /// This method will begin a background task to receive messages from the specified exchange.
@@ -90,7 +90,7 @@ public class MessageReceiver
     /// </summary>
     /// <param name="exchange">The name of the exchange (optional).</param>
     /// <param name="queue">The name of the queue (optional).</param>
-    /// <param name="autoAck">If set to <c>true</c>, messages will be acknowledged automatically.</param>
+    /// <param name="autoAck"><c>true</c> to let the broker consider messages acknowledged on delivery; <c>false</c> to acknowledge each message after the <see cref="MessageReceived"/> handlers return.</param>
     /// <param name="cancellationToken">A <see cref="CancellationToken"/> to allow cancellation of the operation.</param>
     /// <remarks>
     /// This method connects to RabbitMQ, binds the queue to the exchange (if specified),
@@ -135,11 +135,11 @@ public class MessageReceiver
                 .ConfigureAwait(false);
         }
 
-        consumer.ReceivedAsync += (_, args) =>
+        consumer.ReceivedAsync += async (_, args) =>
         {
             if (MessageReceived == null)
             {
-                return Task.CompletedTask;
+                return;
             }
 
             LogConsumer.Trace(
@@ -152,7 +152,10 @@ public class MessageReceiver
 
             MessageReceived.Invoke(this, eventArgs);
 
-            return Task.CompletedTask;
+            if (!autoAck)
+            {
+                await channel.BasicAckAsync(args.DeliveryTag, false).ConfigureAwait(false);
+            }
         };
 
         await channel
