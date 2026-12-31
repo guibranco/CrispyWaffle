@@ -22,6 +22,11 @@ namespace CrispyWaffle.RabbitMQ.Log;
 public class RabbitMQLogProvider : ILogProvider, IDisposable
 {
     /// <summary>
+    /// How long <see cref="Dispose()" /> waits for the queued messages to be published.
+    /// </summary>
+    private static readonly TimeSpan _flushTimeout = TimeSpan.FromSeconds(5);
+
+    /// <summary>
     /// The level.
     /// </summary>
     private LogLevel _level;
@@ -32,19 +37,34 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
     private readonly RabbitMQConnector _connector;
 
     /// <summary>
+    /// The connection.
+    /// </summary>
+    private readonly IConnection _connection;
+
+    /// <summary>
     /// The channel.
     /// </summary>
     private readonly IChannel _channel;
 
     /// <summary>
-    /// The cancellation token.
+    /// Cancels the worker. Linked to the token passed to the constructor.
     /// </summary>
-    private readonly CancellationToken _cancellationToken;
+    private readonly CancellationTokenSource _stopping;
 
     /// <summary>
     /// The queue.
     /// </summary>
-    private readonly ConcurrentQueue<string> _queue;
+    private readonly BlockingCollection<string> _queue;
+
+    /// <summary>
+    /// The thread that publishes the queued messages.
+    /// </summary>
+    private readonly Thread _worker;
+
+    /// <summary>
+    /// 1 once this instance was disposed, 0 before.
+    /// </summary>
+    private int _disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RabbitMQLogProvider" /> class.
@@ -56,11 +76,11 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
     {
         _connector = connector ?? throw new ArgumentNullException(nameof(connector));
 
-        var connection = _connector
+        _connection = _connector
             .ConnectionFactory.CreateConnectionAsync(cancellationToken)
             .GetAwaiter()
             .GetResult();
-        _channel = connection
+        _channel = _connection
             .CreateChannelAsync(cancellationToken: cancellationToken)
             .GetAwaiter()
             .GetResult();
@@ -73,10 +93,14 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
             )
             .GetAwaiter()
             .GetResult();
-        _cancellationToken = cancellationToken;
-        _queue = new ConcurrentQueue<string>();
-        var thread = new Thread(Worker);
-        thread.Start();
+        _stopping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _queue = new BlockingCollection<string>();
+        _worker = new Thread(Worker)
+        {
+            IsBackground = true,
+            Name = "Message queue RabbitMQ log provider worker",
+        };
+        _worker.Start();
     }
 
     /// <summary>
@@ -88,29 +112,24 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
     }
 
     /// <summary>
-    /// Workers this instance.
+    /// Publishes the queued messages until the queue is completed or the worker is canceled.
     /// </summary>
     private void Worker()
     {
-        Thread.CurrentThread.Name = "Message queue RabbitMQ log provider worker";
-        Thread.Sleep(1000);
-
-        while (true)
+        try
         {
-            while (_queue.Count > 0)
+            foreach (var message in _queue.GetConsumingEnumerable(_stopping.Token))
             {
-                if (!_queue.TryDequeue(out var message))
-                {
-                    break;
-                }
-
                 PropagateMessageInternal(message);
             }
-
-            if (_cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
+        }
+        catch (OperationCanceledException)
+        {
+            // The messages still in the queue are dropped.
+        }
+        finally
+        {
+            _queue.CompleteAdding();
         }
     }
 
@@ -128,14 +147,15 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
                     _connector.DefaultExchangeName,
                     string.Empty,
                     (ReadOnlyMemory<byte>)body,
-                    _cancellationToken
+                    _stopping.Token
                 )
                 .GetAwaiter()
                 .GetResult();
         }
         catch (Exception e)
         {
-            LogConsumer.Trace(e);
+            // Not LogConsumer: it would queue the failure in this same provider.
+            System.Diagnostics.Trace.TraceWarning("CrispyWaffle.RabbitMQ: {0}", e.Message);
         }
     }
 
@@ -145,13 +165,31 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
     /// <param name="disposing"><c>true</c> to release both managed and unmanaged resources; <c>false</c> to release only unmanaged resources.</param>
     private void Dispose(bool disposing)
     {
-        if (!disposing)
+        if (!disposing || Interlocked.Exchange(ref _disposed, 1) == 1)
         {
             return;
         }
 
-        _channel.CloseAsync().GetAwaiter().GetResult();
+        _queue.CompleteAdding();
+        var stopped = _worker.Join(_flushTimeout);
+        if (!stopped)
+        {
+            _stopping.Cancel();
+            stopped = _worker.Join(_flushTimeout);
+        }
+
+        // Abort closes like Close, but doesn't throw when the broker is unreachable.
+        _channel.AbortAsync().GetAwaiter().GetResult();
         _channel.Dispose();
+        _connection.AbortAsync().GetAwaiter().GetResult();
+        _connection.Dispose();
+
+        // A worker stuck in a publish still uses these; disposing them would make it throw.
+        if (stopped)
+        {
+            _stopping.Dispose();
+            _queue.Dispose();
+        }
     }
 
     /// <summary>
@@ -197,13 +235,23 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
     }
 
     /// <summary>
-    /// Propagates the internal.
+    /// Queues a message for the worker. The message is dropped when the worker has stopped.
     /// </summary>
     /// <param name="message">The message.</param>
-    private void PropagateInternal(string message) => _queue.Enqueue(message);
+    private void PropagateInternal(string message)
+    {
+        try
+        {
+            _queue.Add(message);
+        }
+        catch (InvalidOperationException)
+        {
+            // The provider was disposed or its token was canceled.
+        }
+    }
 
     /// <summary>
-    /// Performs application-defined tasks associated with freeing, releasing, or resetting unmanaged resources.
+    /// Publishes the messages still in the queue, waiting up to five seconds, then closes the channel and the connection.
     /// </summary>
     public void Dispose()
     {

@@ -57,6 +57,17 @@ public sealed class RabbitMQConnector
     }
 
     /// <summary>
+    /// Initializes a new instance of the <see cref="RabbitMQConnector"/> class with an existing connection factory.
+    /// </summary>
+    /// <param name="connectionFactory">The connection factory.</param>
+    /// <param name="defaultExchange">The default exchange.</param>
+    internal RabbitMQConnector(IConnectionFactory connectionFactory, string defaultExchange)
+    {
+        ConnectionFactory = connectionFactory;
+        DefaultExchangeName = defaultExchange;
+    }
+
+    /// <summary>
     /// Gets the connection factory.
     /// </summary>
     /// <value>The connection factory.</value>
