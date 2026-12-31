@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using CrispyWaffle.Log;
@@ -110,7 +111,11 @@ public class RabbitMQLogProviderTests
 
         // Assert
         _calls.Should().HaveCount(102);
-        _calls.Take(100).Should().OnlyContain(c => c.Contains("message "));
+        _calls
+            .Take(100)
+            .Select(c => Regex.Match(c, @"message \d+").Value)
+            .Should()
+            .Equal(Enumerable.Range(0, 100).Select(i => $"message {i}"));
         _calls.Skip(100).Should().Equal("channel closed", "connection closed");
         connection.Received(1).Dispose();
     }
@@ -134,6 +139,39 @@ public class RabbitMQLogProviderTests
 
         // Assert
         worker.IsAlive.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DisposeShouldCloseTheConnectionWhenAPublishIgnoresTheCancellation()
+    {
+        // Arrange
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = Substitute.For<IConnection>();
+        var provider = CreateProvider(
+            async (body, cancellationToken) =>
+            {
+                await Record(body, cancellationToken);
+                await release.Task;
+            },
+            connection: connection
+        );
+        provider.Info("category", "message");
+        var worker = await _workerThread.Task.WaitAsync(_timeout);
+
+        try
+        {
+            // Act
+            await Task.Run(provider.Dispose).WaitAsync(TimeSpan.FromSeconds(30));
+
+            // Assert
+            connection.Received(1).Dispose();
+        }
+        finally
+        {
+            release.SetResult();
+        }
+
+        worker.Join(_timeout).Should().BeTrue();
     }
 
     private RabbitMQLogProvider CreateProvider(

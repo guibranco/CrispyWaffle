@@ -62,9 +62,9 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
     private readonly Thread _worker;
 
     /// <summary>
-    /// Whether this instance was disposed.
+    /// 1 once this instance was disposed, 0 before.
     /// </summary>
-    private bool _disposed;
+    private int _disposed;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="RabbitMQLogProvider" /> class.
@@ -165,18 +165,17 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
     /// <param name="disposing"><c>true</c> to release both managed and unmanaged resources; <c>false</c> to release only unmanaged resources.</param>
     private void Dispose(bool disposing)
     {
-        if (!disposing || _disposed)
+        if (!disposing || Interlocked.Exchange(ref _disposed, 1) == 1)
         {
             return;
         }
 
-        _disposed = true;
-
         _queue.CompleteAdding();
-        if (!_worker.Join(_flushTimeout))
+        var stopped = _worker.Join(_flushTimeout);
+        if (!stopped)
         {
             _stopping.Cancel();
-            _worker.Join();
+            stopped = _worker.Join(_flushTimeout);
         }
 
         // Abort closes like Close, but doesn't throw when the broker is unreachable.
@@ -184,8 +183,13 @@ public class RabbitMQLogProvider : ILogProvider, IDisposable
         _channel.Dispose();
         _connection.AbortAsync().GetAwaiter().GetResult();
         _connection.Dispose();
-        _stopping.Dispose();
-        _queue.Dispose();
+
+        // A worker stuck in a publish still uses these; disposing them would make it throw.
+        if (stopped)
+        {
+            _stopping.Dispose();
+            _queue.Dispose();
+        }
     }
 
     /// <summary>
