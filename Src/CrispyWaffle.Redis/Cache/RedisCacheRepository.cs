@@ -430,6 +430,11 @@ public class RedisCacheRepository : ICacheRepository, IDisposable
             throw new ArgumentException("Key cannot be null or empty", nameof(key));
         }
 
+        if (string.IsNullOrEmpty(subKey))
+        {
+            throw new ArgumentException("SubKey cannot be null or empty", nameof(subKey));
+        }
+
         try
         {
             // Early cancellation check

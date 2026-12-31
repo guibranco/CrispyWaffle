@@ -120,6 +120,18 @@ public class RedisCacheRepositoryTests
             .WithMessage("Unable to get the item with key user:42 and sub key missing");
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task GetAsyncWithoutASubKeyShouldThrow(string subKey)
+    {
+        // Act
+        var act = async () => await _repository.GetAsync<string>("user:42", subKey);
+
+        // Assert
+        await act.Should().ThrowAsync<ArgumentException>().WithParameterName("subKey");
+    }
+
     [Fact]
     public async Task RemoveAsyncWithSubKeyShouldNotDeleteWhenTheTokenIsCanceled()
     {
