@@ -52,24 +52,23 @@ Only when no `IJobStore` is registered does the dispatcher fall back to the `Bac
 
 An unexpected error in the loop itself is logged and the loop waits 1 second before continuing.
 
-The handler is invoked by reflection: the worker looks up a **public** method named `HandleAsync` on the concrete handler type. Implement `IBackgroundJobHandler<TData>.HandleAsync` as a normal public method, not as an explicit interface implementation, and do not add other `HandleAsync` overloads; otherwise the call throws and the job is retried as described below.
+The handler is invoked through `IBackgroundJobHandler<TData>`, so `HandleAsync` can be a public method or an explicit interface implementation.
 
 ### Lifecycle and retries
 
 | Outcome | What happens |
 |---|---|
 | Handler returns `JobResult.Ok()` | `MarkCompletedAsync`: status `Completed`. |
-| Handler returns `JobResult.Fail(message, retry: true)` and `Attempt + 1 < MaxAttempt` | `Attempt` is incremented and `MarkRetryAsync` sets status `Pending` with `ScheduledAt = UtcNow + backoff`. |
-| Handler returns `Fail` with `retry: false`, or attempts are used up | `MarkFailedAsync`: status `Failed`, `LastError = message` (or `"Job failed"` when the message is `null`). |
+| Handler returns `JobResult.Fail(message, retry: true)`, throws, or gets a payload that cannot be deserialized, and `Attempt + 1 < MaxAttempt` | `Attempt` is incremented and `MarkRetryAsync` sets status `Pending` with `ScheduledAt = UtcNow + backoff`. |
+| Handler returns `Fail` with `retry: false`, or attempts are used up | `MarkFailedAsync`: status `Failed`, `LastError = message` (or `"Job failed"` when the message is `null`). After an exception, the message is the exception's message. |
 | No handler registered under the job's name | `MarkFailedAsync` with `"No handler registered for '<name>'"`. Not retried. |
 | Handler type cannot be resolved from DI | `MarkFailedAsync` with `"Handler type <type> not resolved from DI"`. Not retried. |
-| Handler throws, or the payload cannot be deserialized | Logged, `Attempt` incremented, rescheduled with backoff. `MaxAttempt` is **not** checked on this path, so a job that always throws is retried indefinitely (every 300 seconds once the cap is reached). |
 
-The backoff is `min(2^min(Attempt, 10), 300)` seconds, where `Attempt` is the already incremented count: 2, 4, 8, 16, 32, 64, 128, 256, then 300 seconds. The cap is hard-coded; `JobOptions.MaxBackoffSeconds` is not read. `JobEntity.RetryDelaySeconds` is also not read.
+The backoff is `min(2^Attempt, JobOptions.MaxBackoffSeconds)` seconds, where `Attempt` is the already incremented count. With the default cap: 2, 4, 8, 16, 32, 64, 128, 256, then 300 seconds. `JobEntity.RetryDelaySeconds` is also not read.
 
-`MaxAttempt` counts total executions. With the default of 3, a handler that keeps returning `Fail(..., retry: true)` runs three times and is then marked `Failed`.
+`MaxAttempt` counts total executions. With the default of 3, a handler that keeps throwing or returning `Fail(..., retry: true)` runs three times and is then marked `Failed`.
 
-On shutdown, a job interrupted by the stopping token is normally caught by the "handler throws" path and rescheduled with backoff. The `JobStatus.Dead` value is never assigned by the library.
+On shutdown, a job whose handler is interrupted by the stopping token goes back to `Pending`, due 5 seconds later. Without a store, it goes back to the in-memory queue, which is lost when the process stops. The interruption does not count as an attempt. The `JobStatus.Dead` value is never assigned by the library.
 
 ### Job stores
 
@@ -87,7 +86,7 @@ Treat the EF Core store as experimental until these are fixed.
 
 ### Monitoring
 
-`JobMetrics` is a singleton dictionary of named counters. The library registers it but does not increment any counter itself, so you record the values you care about, for example from your handlers. `MonitoringMiddleware` serves `JobMetrics.Snapshot()` as a JSON object (`{"counter": value}`) for any request whose path starts with the segment `/jobs/metrics`, and passes every other request on. There is no `UseXxx` extension; add it with `app.UseMiddleware<MonitoringMiddleware>()`. The endpoint has no authentication of its own.
+`JobMetrics` is a singleton dictionary of named counters. The library increments `enqueued`, `completed`, `failed` and `retried`, and you can record your own counters, for example from your handlers. `retried` counts scheduled retries, so a job that runs three times and then fails adds 2 to `retried` and 1 to `failed`. `MonitoringMiddleware` serves `JobMetrics.Snapshot()` as a JSON object (`{"counter": value}`) for any request whose path starts with the segment `/jobs/metrics`, and passes every other request on. There is no `UseXxx` extension; add it with `app.UseMiddleware<MonitoringMiddleware>()`. The endpoint has no authentication of its own.
 
 ### Recurring work
 
@@ -186,7 +185,7 @@ Because `maxAttempts` defaults to `3` here and is always passed on, `JobOptions.
 
 | Member | Description |
 |---|---|
-| `HandleAsync(TData data, CancellationToken cancellationToken)` | Runs the job. `data` is the payload deserialized with `System.Text.Json` default options (`null`/`default` when the payload is empty). The token is the host's stopping token. Return `JobResult.Ok()` or `JobResult.Fail(...)`. Must be a public method on the handler class (see [Worker loop](#worker-loop)). |
+| `HandleAsync(TData data, CancellationToken cancellationToken)` | Runs the job. `data` is the payload deserialized with `System.Text.Json` default options (`null`/`default` when the payload is empty). The token is the host's stopping token. Return `JobResult.Ok()` or `JobResult.Fail(...)`. |
 
 ### `IBackgroundJob`
 
@@ -292,7 +291,7 @@ When the worker uses this queue, a job that is not yet due is dequeued and enque
 | `WorkerCount` | `int`. Number of concurrent worker loops. Default `Environment.ProcessorCount`. |
 | `DefaultMaxAttempt` | `int`. `MaxAttempt` for jobs added through `JobDispatcher` without `maxAttempts`. Default `3`. |
 | `PollingInterval` | `TimeSpan`. Sleep between store polls when no job is due. Default 2 seconds. |
-| `MaxBackoffSeconds` | `int`. Default `300`. Not used; the worker's 300-second cap is hard-coded. |
+| `MaxBackoffSeconds` | `int`. Maximum delay before a retry, in seconds. Default `300`. |
 
 ### `JobEntity`
 
@@ -307,7 +306,7 @@ When the worker uses this queue, a job that is not yet due is dequeued and enque
 | `Status` | `JobStatus`. Default `Pending`. |
 | `ScheduledAt` | `DateTimeOffset?`. When the job becomes due; `null` means immediately. |
 | `Attempt` | `int`. Number of failed executions so far. Default `0`. |
-| `MaxAttempt` | `int`. Maximum executions for `JobResult.Fail(..., retry: true)` outcomes. Default `3`. |
+| `MaxAttempt` | `int`. Maximum executions when the handler throws or returns `JobResult.Fail(..., retry: true)`. Default `3`. |
 | `LastError` | `string?`. Error recorded when the job is marked `Failed`. |
 | `CreatedAt` | `DateTimeOffset`. Default `UtcNow` at construction. |
 | `UpdatedAt` | `DateTimeOffset`. Updated by the stores on every change. |
@@ -337,7 +336,7 @@ When the worker uses this queue, a job that is not yet due is dequeued and enque
 
 ### `JobMetrics`
 
-`public class JobMetrics` — thread-safe named counters, registered as a singleton (namespace `CrispyWaffle.BackgroundJobs.Monitoring`). Nothing in the package increments them.
+`public class JobMetrics` — thread-safe named counters, registered as a singleton (namespace `CrispyWaffle.BackgroundJobs.Monitoring`). The package increments `enqueued`, `completed`, `failed` and `retried`.
 
 | Member | Description |
 |---|---|
@@ -366,7 +365,7 @@ When the worker uses this queue, a job that is not yet due is dequeued and enque
 
 ### `JobFailedException`
 
-`public class JobFailedException : Exception` — namespace `CrispyWaffle.BackgroundJobs.Exceptions`. Has one constructor, `JobFailedException(string message)`. The package never throws it; if a handler throws it, it is treated like any other exception (logged and retried).
+`public class JobFailedException : Exception` — namespace `CrispyWaffle.BackgroundJobs.Exceptions`. Has one constructor, `JobFailedException(string message)`. The package never throws it; if a handler throws it, it is treated like any other exception (logged and retried until `MaxAttempt`).
 
 ## Examples
 
@@ -409,7 +408,7 @@ builder.Services.AddCrispyBackgroundJobs();
 builder.Services.AddJobHandler<ResizeImageHandler, ResizeImageData>("resize-image");
 
 var app = builder.Build();
-app.UseMiddleware<MonitoringMiddleware>(); // GET /jobs/metrics -> {"resize-image.ok":12}
+app.UseMiddleware<MonitoringMiddleware>(); // GET /jobs/metrics -> {"enqueued":12,"completed":12,"resize-image.ok":12}
 app.Run();
 
 public sealed record ResizeImageData(string Path, int Width);

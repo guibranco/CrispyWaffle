@@ -1,5 +1,7 @@
+using System.Reflection;
 using System.Text.Json;
 using CrispyWaffle.BackgroundJobs.Abstractions;
+using CrispyWaffle.BackgroundJobs.Monitoring;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -15,6 +17,7 @@ public class BackgroundWorker : BackgroundService
     private readonly BackgroundJobQueue? _queue;
     private readonly IJobStore? _store;
     private readonly IJobHandlerRegistry _registry;
+    private readonly JobMetrics? _metrics;
     private readonly JobOptions _options;
     private readonly ILogger<BackgroundWorker> _logger;
 
@@ -37,6 +40,7 @@ public class BackgroundWorker : BackgroundService
         // These may or may not be registered depending on configuration; resolve lazily per scope
         _queue = provider.GetService<BackgroundJobQueue>();
         _store = provider.GetService<IJobStore>();
+        _metrics = provider.GetService<JobMetrics>();
         _registry = provider.GetRequiredService<IJobHandlerRegistry>();
     }
 
@@ -50,7 +54,10 @@ public class BackgroundWorker : BackgroundService
 
         var tasks = new Task[_options.WorkerCount];
         for (int i = 0; i < _options.WorkerCount; i++)
-            tasks[i] = Task.Run(() => WorkerLoopAsync(i, stoppingToken), stoppingToken);
+        {
+            var workerId = i;
+            tasks[i] = Task.Run(() => WorkerLoopAsync(workerId, stoppingToken), stoppingToken);
+        }
 
         return Task.WhenAll(tasks);
     }
@@ -72,6 +79,10 @@ public class BackgroundWorker : BackgroundService
 
                 if (!await ProcessJobWithScopeAsync(job, stoppingToken))
                     break; // shutting down
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break; // shutting down
             }
             catch (Exception ex)
             {
@@ -111,7 +122,7 @@ public class BackgroundWorker : BackgroundService
         if (!job.ScheduledAt.HasValue || job.ScheduledAt.Value <= DateTimeOffset.UtcNow)
             return false;
 
-        // For persistence, mark back to pending with same ScheduledAt; for in-memory, just re-enqueue.
+        // For persistence, mark back to pending with same ScheduledAt; for in-memory, re-enqueue once due.
         if (_store != null)
         {
             // mark as Pending again (store.FetchNextAsync should have returned only due jobs, this is defensive)
@@ -119,10 +130,30 @@ public class BackgroundWorker : BackgroundService
         }
         else
         {
-            _queue!.Enqueue(job);
+            _ = EnqueueWhenDueAsync(job, stoppingToken);
         }
 
         return true;
+    }
+
+    private async Task EnqueueWhenDueAsync(JobEntity job, CancellationToken stoppingToken)
+    {
+        // Task.Delay has an upper limit; a job that is still not due after a day waits again.
+        var delay = job.ScheduledAt!.Value - DateTimeOffset.UtcNow;
+        if (delay > TimeSpan.FromDays(1))
+            delay = TimeSpan.FromDays(1);
+
+        try
+        {
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay, stoppingToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutting down: put the job back now, so it stays in the queue.
+        }
+
+        _queue!.Enqueue(job);
     }
 
     private async Task<bool> ProcessJobWithScopeAsync(
@@ -145,7 +176,7 @@ public class BackgroundWorker : BackgroundService
             if (_store != null)
             {
                 var next = DateTimeOffset.UtcNow.AddSeconds(5);
-                await _store.MarkRetryAsync(job.Id, next, job.Attempt, stoppingToken);
+                await _store.MarkRetryAsync(job.Id, next, job.Attempt, CancellationToken.None);
             }
             else
             {
@@ -172,15 +203,12 @@ public class BackgroundWorker : BackgroundService
         CancellationToken cancellationToken
     )
     {
+        // The outcome of an execution is stored without the stopping token, so it is not lost on shutdown.
         try
         {
             if (!_registry.TryGet(job.HandlerName, out var handlerType, out var dataType))
             {
-                await FailJobAsync(
-                    job,
-                    $"No handler registered for '{job.HandlerName}'",
-                    cancellationToken
-                );
+                await FailJobAsync(job, $"No handler registered for '{job.HandlerName}'");
                 return false;
             }
 
@@ -191,44 +219,42 @@ public class BackgroundWorker : BackgroundService
             var handler = scopedProvider.GetService(handlerType!);
             if (handler == null)
             {
-                await FailJobAsync(
-                    job,
-                    $"Handler type {handlerType} not resolved from DI",
-                    cancellationToken
-                );
+                await FailJobAsync(job, $"Handler type {handlerType} not resolved from DI");
                 return false;
             }
 
             // Invoke handler using reflection and await the Task<JobResult>
-            var result = await InvokeHandleAsync(handler, data, cancellationToken);
+            var result = await InvokeHandleAsync(handler, dataType!, data, cancellationToken);
 
             if (result.Success)
             {
                 if (_store != null)
-                    await _store.MarkCompletedAsync(job.Id, cancellationToken);
+                    await _store.MarkCompletedAsync(job.Id, CancellationToken.None);
+                _metrics?.Increment("completed");
                 return true;
             }
 
-            await HandleJobFailureAsync(job, result, cancellationToken);
+            await HandleJobFailureAsync(job, result);
             return false;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw; // interrupted by the shutdown, not a failed attempt
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Exception when processing job {JobId}", job.Id);
-            await ScheduleRetryAsync(job, cancellationToken);
+            await HandleJobFailureAsync(job, JobResult.Fail(ex.Message, retry: true));
             return false;
         }
     }
 
-    private async Task FailJobAsync(
-        JobEntity job,
-        string message,
-        CancellationToken cancellationToken
-    )
+    private async Task FailJobAsync(JobEntity job, string message)
     {
         _logger.LogError(message);
         if (_store != null)
-            await _store.MarkFailedAsync(job.Id, message, cancellationToken);
+            await _store.MarkFailedAsync(job.Id, message, CancellationToken.None);
+        _metrics?.Increment("failed");
     }
 
     private static object? DeserializePayload(JobEntity job, Type? dataType)
@@ -238,11 +264,7 @@ public class BackgroundWorker : BackgroundService
         return JsonSerializer.Deserialize(job.Payload, dataType ?? typeof(object));
     }
 
-    private async Task HandleJobFailureAsync(
-        JobEntity job,
-        JobResult result,
-        CancellationToken cancellationToken
-    )
+    private async Task HandleJobFailureAsync(JobEntity job, JobResult result)
     {
         job.Attempt++;
         var shouldRetry = result.Retry && job.Attempt < job.MaxAttempt;
@@ -260,109 +282,69 @@ public class BackgroundWorker : BackgroundService
 
             if (_store != null)
             {
-                await _store.MarkRetryAsync(job.Id, nextAttempt, job.Attempt, cancellationToken);
+                await _store.MarkRetryAsync(
+                    job.Id,
+                    nextAttempt,
+                    job.Attempt,
+                    CancellationToken.None
+                );
             }
             else
             {
                 job.ScheduledAt = nextAttempt;
                 _queue!.Enqueue(job);
             }
+
+            _metrics?.Increment("retried");
         }
         else
         {
             // exhaust
             var err = result.ErrorMessage ?? "Job failed";
             if (_store != null)
-                await _store.MarkFailedAsync(job.Id, err, cancellationToken);
+                await _store.MarkFailedAsync(job.Id, err, CancellationToken.None);
             else
                 _logger.LogError(
                     "Job {JobId} failed and will not be retried: {Error}",
                     job.Id,
                     err
                 );
+
+            _metrics?.Increment("failed");
         }
     }
 
-    private async Task ScheduleRetryAsync(JobEntity job, CancellationToken cancellationToken)
+    private int ComputeBackoffSeconds(int attempt)
     {
-        job.Attempt++;
-        var nextAttempt = DateTimeOffset.UtcNow.AddSeconds(ComputeBackoffSeconds(job.Attempt));
-
-        if (_store != null)
-        {
-            await _store.MarkRetryAsync(job.Id, nextAttempt, job.Attempt, cancellationToken);
-        }
-        else
-        {
-            job.ScheduledAt = nextAttempt;
-            _queue!.Enqueue(job);
-        }
-    }
-
-    private static int ComputeBackoffSeconds(int attempt)
-    {
-        // exponential backoff with cap
-        var seconds = (int)Math.Pow(2, Math.Min(attempt, 10));
-        return Math.Min(seconds, 300);
+        // exponential backoff with cap; 2^30 is the largest power of two that fits in an int
+        var seconds = 1 << Math.Min(attempt, 30);
+        return Math.Clamp(seconds, 0, Math.Max(0, _options.MaxBackoffSeconds));
     }
 
     private static async Task<JobResult> InvokeHandleAsync(
         object handler,
+        Type dataType,
         object? data,
         CancellationToken cancellationToken
     )
     {
-        // Find HandleAsync method (TData, CancellationToken)
-        var method = handler.GetType().GetMethod("HandleAsync");
-        if (method == null)
-            throw new InvalidOperationException("Handler does not implement HandleAsync");
+        // Use the interface method, so explicit implementations and HandleAsync overloads work too
+        var method = typeof(IBackgroundJobHandler<>)
+            .MakeGenericType(dataType)
+            .GetMethod(nameof(IBackgroundJobHandler<object>.HandleAsync))!;
 
-        var parameters = method.GetParameters();
-        object? invokeArg1 = null;
-        object? invokeArg2 = null;
-        if (parameters.Length == 2)
-        {
-            invokeArg1 = data;
-            invokeArg2 = cancellationToken;
-        }
-        else if (parameters.Length == 1)
-        {
-            invokeArg1 = data ?? cancellationToken;
-            if (invokeArg1 is CancellationToken)
-            {
-                invokeArg2 = null;
-            }
-        }
-
-        var taskObj = method.Invoke(
-            handler,
-            invokeArg2 == null ? new[] { invokeArg1 } : new[] { invokeArg1, invokeArg2 }
-        );
-        if (taskObj == null)
+        // DoNotWrapExceptions: report the handler's own exception, not a TargetInvocationException
+        var task = (Task<JobResult>?)
+            method.Invoke(
+                handler,
+                BindingFlags.DoNotWrapExceptions,
+                null,
+                [data, cancellationToken],
+                null
+            );
+        if (task == null)
             throw new InvalidOperationException("Handler returned null instead of Task<JobResult>");
 
-        // support Task<JobResult> and Task
-        if (taskObj is Task<JobResult> typed)
-        {
-            return await typed;
-        }
-
-        if (taskObj is Task task)
-        {
-            await task;
-            // attempt to read Result property (in case of Task<T>)
-            var resultProperty = task.GetType().GetProperty("Result");
-            if (resultProperty != null)
-            {
-                var res = resultProperty.GetValue(task);
-                if (res is JobResult jr)
-                    return jr;
-            }
-
-            // else assume success
-            return JobResult.Ok();
-        }
-
-        throw new InvalidOperationException("Handler.HandleAsync returned unsupported type");
+        return await task;
     }
 }
