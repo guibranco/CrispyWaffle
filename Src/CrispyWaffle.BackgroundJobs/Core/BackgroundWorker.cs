@@ -122,7 +122,7 @@ public class BackgroundWorker : BackgroundService
         if (!job.ScheduledAt.HasValue || job.ScheduledAt.Value <= DateTimeOffset.UtcNow)
             return false;
 
-        // For persistence, mark back to pending with same ScheduledAt; for in-memory, just re-enqueue.
+        // For persistence, mark back to pending with same ScheduledAt; for in-memory, re-enqueue once due.
         if (_store != null)
         {
             // mark as Pending again (store.FetchNextAsync should have returned only due jobs, this is defensive)
@@ -130,10 +130,30 @@ public class BackgroundWorker : BackgroundService
         }
         else
         {
-            _queue!.Enqueue(job);
+            _ = EnqueueWhenDueAsync(job, stoppingToken);
         }
 
         return true;
+    }
+
+    private async Task EnqueueWhenDueAsync(JobEntity job, CancellationToken stoppingToken)
+    {
+        // Task.Delay has an upper limit; a job that is still not due after a day waits again.
+        var delay = job.ScheduledAt!.Value - DateTimeOffset.UtcNow;
+        if (delay > TimeSpan.FromDays(1))
+            delay = TimeSpan.FromDays(1);
+
+        try
+        {
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay, stoppingToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutting down: put the job back now, so it stays in the queue.
+        }
+
+        _queue!.Enqueue(job);
     }
 
     private async Task<bool> ProcessJobWithScopeAsync(
@@ -298,7 +318,7 @@ public class BackgroundWorker : BackgroundService
     {
         // exponential backoff with cap; 2^30 is the largest power of two that fits in an int
         var seconds = 1 << Math.Min(attempt, 30);
-        return Math.Min(seconds, _options.MaxBackoffSeconds);
+        return Math.Clamp(seconds, 0, Math.Max(0, _options.MaxBackoffSeconds));
     }
 
     private static async Task<JobResult> InvokeHandleAsync(

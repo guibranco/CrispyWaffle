@@ -173,7 +173,7 @@ public class BackgroundWorkerTests
 
         // Assert
         outcome.Kind.Should().Be(OutcomeKind.Failed);
-        outcome.Error.Should().NotBeNullOrEmpty();
+        outcome.Error.Should().Contain("invalid JSON literal");
     }
 
     [Fact]
@@ -197,6 +197,7 @@ public class BackgroundWorkerTests
     }
 
     [Theory]
+    [InlineData(-5, 0)]
     [InlineData(1, 1)]
     [InlineData(5000, 4096)]
     public async Task BackoffShouldBeCappedAtMaxBackoffSeconds(int maxBackoff, int expectedSeconds)
@@ -282,6 +283,43 @@ public class BackgroundWorkerTests
             .Should()
             .Contain(["Worker 0 started", "Worker 1 started", "Worker 2 started"])
             .And.Contain(["Worker 0 stopping", "Worker 1 stopping", "Worker 2 stopping"]);
+    }
+
+    [Fact]
+    public async Task InMemoryJobShouldStayOutOfTheQueueUntilItIsDue()
+    {
+        // Arrange
+        var queue = new BackgroundJobQueue();
+        var registry = new JobHandlerRegistry();
+        registry.Register<StubHandler, string>(HandlerName);
+        var handler = new StubHandler(() => Task.FromResult(JobResult.Ok()));
+        var services = new ServiceCollection();
+        services.AddSingleton(queue);
+        services.AddSingleton<IJobHandlerRegistry>(registry);
+        services.AddSingleton(handler);
+        await using var provider = services.BuildServiceProvider();
+        using var worker = new BackgroundWorker(
+            provider,
+            new JobOptions { WorkerCount = 1 },
+            NullLogger<BackgroundWorker>.Instance
+        );
+        var job = CreateJob();
+        job.ScheduledAt = DateTimeOffset.UtcNow.AddSeconds(2);
+        queue.Enqueue(job);
+
+        // Act
+        await worker.StartAsync(CancellationToken.None);
+        await Task.Delay(500);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        var queuedBeforeDue = await queue.DequeueAsync(cts.Token);
+        var ranBeforeDue = handler.ReceivedData != null;
+        await WaitUntilAsync(() => handler.ReceivedData != null);
+        await worker.StopAsync(CancellationToken.None);
+
+        // Assert
+        queuedBeforeDue.Should().BeNull("the job should not circulate in the queue while it waits");
+        ranBeforeDue.Should().BeFalse();
+        handler.ReceivedData.Should().Be("payload");
     }
 
     [Fact]

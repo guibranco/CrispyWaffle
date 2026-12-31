@@ -68,7 +68,7 @@ The backoff is `min(2^Attempt, JobOptions.MaxBackoffSeconds)` seconds, where `At
 
 `MaxAttempt` counts total executions. With the default of 3, a handler that keeps throwing or returning `Fail(..., retry: true)` runs three times and is then marked `Failed`.
 
-On shutdown, a job whose handler is interrupted by the stopping token goes back to `Pending`, due 5 seconds later. The interruption does not count as an attempt. The `JobStatus.Dead` value is never assigned by the library.
+On shutdown, a job whose handler is interrupted by the stopping token goes back to `Pending`, due 5 seconds later. Without a store, it goes back to the in-memory queue, which is lost when the process stops. The interruption does not count as an attempt. The `JobStatus.Dead` value is never assigned by the library.
 
 ### Job stores
 
